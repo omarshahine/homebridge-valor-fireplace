@@ -40,6 +40,7 @@ src/
 - **Polling**: Status polled every 15s; device marked unreachable after 5min without response
 - **Status packets**: 106-character strings parsed by `FireplaceStatus`
 - **Request merging**: Multiple rapid changes are merged into one request (10s debounce). Failed requests retry up to 10 times.
+- **Retry delay**: `RETRY_DELAY_MS` is 90s, separate from the 10s `DEBOUNCE_MS`. A 10s retry fired before the 40s ignite plus 15s status poll could settle, causing spurious retry storms.
 - **Ignition**: 40s async delay after ignite command; 30s for shutdown
 - **Temperature**: Always Celsius internally (0-36°C range). In Manual mode, flame height percentage is mapped to the 5-36 range for the slider.
 - **HomeKit mapping**: HeaterCooler service (heat only), ContactSensor for reachability, SwingMode for aux fan, LockPhysicalControls for parental lock (60s activation delay)
@@ -64,36 +65,11 @@ Platform name: `ValorFireplace`. Each fireplace needs a **static IP address**.
 
 - TypeScript with `strict: true`, `noImplicitAny: false`
 - Single quotes, 2-space indent, 140 char max line length
-- ESLint config in `.eslintrc`
+- ESLint flat config in `eslint.config.mjs`
 
-## Claude Code GitHub Actions
+## Clawpatch
 
-This repo uses Claude Code GitHub Actions for PR automation:
-
-- **`claude-code-review.yml`** - Auto-reviews PRs when marked "Ready for review" (draft → ready triggers review)
-- **`claude.yml`** - Responds to `@claude` mentions in PR/issue comments for manual reviews
-
-**Workflow:** Open PRs as draft → push commits → mark "Ready for review" to trigger auto-review. Use `@claude` in comments for follow-up reviews.
-
-## Clawpatch Code Review
-
-This repo uses [Clawpatch](https://clawpatch.ai) for local automated code review. Keep `.clawpatch/` ignored; it is generated runtime state containing features, findings, reports, runs, and patch attempts.
-
-Standard workflow:
-
-```bash
-clawpatch doctor
-clawpatch init          # first time only
-clawpatch map
-clawpatch review --limit 10
-clawpatch report --output .clawpatch/reports/summary.md
-clawpatch show --finding <id>
-clawpatch fix --finding <id>
-clawpatch revalidate --finding <id>
-```
-
-If this repo needs hand-authored feature coverage, keep those curated definitions in `tools/clawpatch/features/` and sync/copy them into `.clawpatch/features/` before review. Do not commit `.clawpatch/` generated state.
-
+Clawpatch: state in `.clawpatch/` (gitignored, never commit); curated features in `tools/clawpatch/features/`. Workflow: the shipyard-clawpatch skill.
 
 <!-- BEGIN CLAUDE MEMORY IMPORT: -Users-omarshahine-GitHub-homebridge-valor-fireplace -->
 ## Imported Claude Project Memory
@@ -114,10 +90,5 @@ Durable memory promoted from `~/.claude/projects/-Users-omarshahine-GitHub-homeb
 ## .npmignore
 - Must exclude `.claude/`, `.cursor/`, and `AGENTS.md` (case-sensitive)
 - Fixed in v2.0.3 — was previously leaking `.claude/settings.local.json` and `.cursor/BUGBOT.md`
-
-## Version History
-- v2.0.4: Retry delay 10s→90s (RETRY_DELAY_MS), split from 10s debounce (DEBOUNCE_MS). Old 10s retry fired before 40s ignite + 15s status poll could settle, causing spurious retry storms.
-- v2.0.3: Fixed phantom status logs, added retry limit (MAX_RETRIES=10), cleaned .npmignore
-- v2.0.2: Initial certified version
 
 <!-- END CLAUDE MEMORY IMPORT: -Users-omarshahine-GitHub-homebridge-valor-fireplace -->
