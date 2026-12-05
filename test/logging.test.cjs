@@ -42,10 +42,29 @@ test('refreshing a full limiter does not evict a different warning', () => {
   now = 300101;
   warn('warning 0');
   assert.equal(log.messages.warn.length, 102);
-  // A new key evicts the oldest entry, so that entry logs immediately again.
+  // Refreshing warning 0 made it recent; warning 1 is now least recent.
   warn('new warning');
   warn('warning 0');
+  assert.equal(log.messages.warn.length, 103);
+  warn('warning 1');
   assert.equal(log.messages.warn.length, 104);
+});
+
+test('suppressed warning access updates LRU order without resetting cooldown', () => {
+  let now = 0;
+  const log = logger();
+  const warn = createWarningLogger(log, () => now);
+  for (let i = 0; i < 100; i++) warn(`warning ${i}`);
+  now = 1000;
+  warn('warning 0');
+  warn('new warning');
+  warn('warning 0');
+  assert.equal(log.messages.warn.length, 101, 'recent suppressed warning remains cached');
+  warn('warning 1');
+  assert.equal(log.messages.warn.length, 102, 'least recently used warning was evicted');
+  now = 300000;
+  warn('warning 0');
+  assert.equal(log.messages.warn.length, 103, 'access must not extend the original cooldown');
 });
 
 test('each new outage logs an error even within the warning cooldown', t => {
@@ -59,10 +78,14 @@ test('each new outage logs an error even within the warning cooldown', t => {
     enforceNoManualMode: () => {}, guardFlameOff: () => {},
     lostConnection: false, connectionLossReported: false,
   });
+  const recoveryShutoff = t.mock.method(controller, 'guardFlameOff');
   controller.refreshStatus();
   now += 15000;
   controller.refreshStatus();
+  assert.equal(recoveryShutoff.mock.callCount(), 0);
   controller.processStatusResponse('0'.repeat(106));
+  assert.equal(recoveryShutoff.mock.callCount(), 1, 'recovery still requests safety shutdown');
+  assert.equal(controller.lostConnection, true, 'existing safety flag remains set until polling');
   now += 15000;
   controller.refreshStatus();
   controller.refreshStatus();

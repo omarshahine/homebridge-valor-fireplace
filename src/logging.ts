@@ -6,10 +6,15 @@ export function createWarningLogger(log: Logger, now = Date.now): (message: stri
   return (message: string) => {
     const time = now();
     const previous = lastWarnings.get(message);
+    if (previous !== undefined) {
+      // Touch on access without extending the warning's cooldown.
+      lastWarnings.delete(message);
+      lastWarnings.set(message, previous);
+    }
     if (previous !== undefined && time - previous < 300_000) {
       return;
     }
-    // Bound memory if errors contain many distinct details.
+    // Bound memory by evicting the least recently accessed warning.
     if (previous === undefined && lastWarnings.size >= 100) {
       lastWarnings.delete(lastWarnings.keys().next().value!);
     }
