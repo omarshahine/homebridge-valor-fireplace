@@ -1,5 +1,10 @@
 # Changelog
 
+## [2.1.8] - 2026-12-05
+
+### Fixed
+- Routine fireplace polling stays out of normal logs when debug is disabled. Meaningful state changes and safety warnings remain visible (#31).
+
 ## [2.1.7] - 2026-09-06
 
 ### Fixed
