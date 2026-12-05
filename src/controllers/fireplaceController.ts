@@ -418,7 +418,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     try {
       await this.guardFlameOff();
     } catch (err) {
-      this.warn(`[ignite] Post-abort shutoff failed: ${(err as Error).message}`);
+      this.log.warn(`[ignite] Post-abort shutoff failed: ${(err as Error).message}`);
     }
   }
 
@@ -524,7 +524,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
       this.sendCommand('313003');
       offSent = true;
     } catch {
-      this.warn('[shutdown] Initial GuardFlame Off send failed — will retry inside poll loop');
+      this.log.warn('[shutdown] Initial GuardFlame Off send failed — will retry inside poll loop');
     }
     const start = Date.now();
     const ceilingMs = FireplaceController.SHUTDOWN_CEILING_MS;
@@ -547,7 +547,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
           offSent = true;
           this.log.info('[shutdown] GuardFlame Off command resent after earlier failure');
         } catch {
-          this.warn('[shutdown] GuardFlame Off send still failing — will retry next tick');
+          this.log.warn('[shutdown] GuardFlame Off send still failing — will retry next tick');
         }
       }
       const responsePromise = this.waitForNextStatus(FireplaceController.STATUS_RESPONSE_TIMEOUT_MS);

@@ -318,7 +318,7 @@ export class FireplacePlatformAccessory {
     this.lastStatusKey = key;
 
     if (first) {
-      this.platform.log.debug(`Initial status - ${formattedStatus}`);
+      this.platform.log.info(`Initial status - ${formattedStatus}`);
     } else if (statusChanged) {
       this.platform.log.info(`Status changed - ${formattedStatus}`);
     } else if (this.platform.debugMode && (status.mode !== OperationMode.Off

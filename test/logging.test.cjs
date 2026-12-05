@@ -114,6 +114,45 @@ test('socket errors remain debug-only and still destroy the failed socket', t =>
   assert.equal(socket.destroyed, true);
 });
 
+test('post-abort shutoff failures always warn within the cooldown', async t => {
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  const log = logger();
+  const controller = Object.create(FireplaceController.prototype);
+  Object.assign(controller, {
+    log, warn: createWarningLogger(log),
+    guardFlameOff: async () => { throw new Error('test shutoff failure'); },
+  });
+  await controller.ensureOffAfterAbort();
+  now += 1000;
+  await controller.ensureOffAfterAbort();
+  assert.deepEqual(log.messages.warn, [
+    '[ignite] Post-abort shutoff failed: test shutoff failure',
+    '[ignite] Post-abort shutoff failed: test shutoff failure',
+  ]);
+});
+
+test('initial shutdown send and each failed resend always warn', async t => {
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  const log = logger();
+  const controller = Object.create(FireplaceController.prototype);
+  Object.assign(controller, {
+    log, warn: createWarningLogger(log), emit: () => {},
+    sendCommand: command => {
+      if (command === '313003') throw new Error('test shutdown send failure');
+    },
+    delay: async ms => { now += ms; },
+    waitForNextStatus: async ms => { now += ms; return undefined; },
+  });
+  for (let i = 0; i < 2; i++) {
+    controller.shuttingDown = false;
+    assert.equal(await controller.guardFlameOff(), false);
+  }
+  assert.equal(log.messages.warn.filter(m => m.includes('Initial GuardFlame Off send failed')).length, 2);
+  assert.equal(log.messages.warn.filter(m => m.includes('send still failing')).length, 12);
+});
+
 test('plugin debug opt-in keeps active polls visible without Homebridge debug', () => {
   for (const debugMode of [false, true]) {
     const log = logger();
@@ -123,14 +162,16 @@ test('plugin debug opt-in keeps active polls visible without Homebridge debug', 
       currentTemperature: 19, auxOn: false, igniting: false,
       shuttingDown: false, guardFlameOn: true };
     accessory.logStatus(status);
+    assert.equal(log.messages.info.length, 1);
+    assert.match(log.messages.info[0], /^Initial status - /);
     for (let i = 0; i < 240; i++) {
       accessory.logStatus({ ...status, currentTemperature: 18 + i % 3 });
     }
-    assert.equal(log.messages.info.length, debugMode ? 240 : 0);
+    assert.equal(log.messages.info.length, debugMode ? 241 : 1);
     accessory.logStatus({ ...status, targetTemperature: 21 });
     accessory.logStatus({ ...status, mode: OperationMode.Off, guardFlameOn: false });
-    assert.equal(log.messages.info.length, debugMode ? 242 : 2);
+    assert.equal(log.messages.info.length, debugMode ? 243 : 3);
     accessory.logStatus({ ...status, mode: OperationMode.Off, guardFlameOn: false });
-    assert.equal(log.messages.info.length, debugMode ? 242 : 2, 'idle repeats stay debug only');
+    assert.equal(log.messages.info.length, debugMode ? 243 : 3, 'idle repeats stay debug only');
   }
 });
