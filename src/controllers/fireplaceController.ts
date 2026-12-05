@@ -1,3 +1,4 @@
+import { createWarningLogger } from '../logging';
 import { IDeviceConfig } from '../models/deviceConfig';
 import EventEmitter from 'events';
 import net, { Socket } from 'net';
@@ -44,6 +45,7 @@ export interface IFireplaceEvents {
 }
 
 export class FireplaceController extends EventEmitter implements IFireplaceController, IFireplaceEvents {
+  private readonly warn = createWarningLogger(this.log);
   private readonly config: IDeviceConfig;
   private height = FlameHeight.Step11;
   private statusTimer: NodeJS.Timeout | undefined;
@@ -60,6 +62,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
   private igniting = false;
   private shuttingDown = false;
   private lostConnection = false;
+  private connectionLossReported = false;
   /**
    * True for the entire lifetime of an `igniteFireplace()` run — across all
    * attempts AND the waits between them. Unlike `igniting`, this is OUR
@@ -186,16 +189,17 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
 
     if (this.lastStatus) {
       // Security mechanisnm to turn off fireplace when we had contcat before.
-      this.lostConnection = !isReachable;
-      if (this.lostConnection){
-        this.log.error('Lost contact!');
+      if (!isReachable && !this.connectionLossReported) {
+        this.warn('Lost contact!');
+        this.connectionLossReported = true;
       }
+      this.lostConnection = !isReachable;
     }
 
     try {
       this.sendCommand('303303');
     } catch {
-      this.log.error('Failed to refresh!');
+      this.warn('Failed to refresh!');
     }
   }
 
@@ -207,6 +211,10 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     this.lastStatus = newStatus;
     this.emit('status', this.lastStatus);
     this.enforceNoManualMode(newStatus);
+    if (this.connectionLossReported) {
+      this.log.info('Connection restored');
+      this.connectionLossReported = false;
+    }
     if (this.lostConnection) {
       // Make sure to turn it off, as we are not sure which state we are in.
       this.guardFlameOff();
@@ -280,14 +288,14 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
       // Fall back to 20C (~68F) when the receiver has no retained setpoint,
       // matching the default used elsewhere for mode changes.
       const retained = status.targetTemperature > 0 ? status.targetTemperature : 20;
-      this.log.warn(
+      this.warn(
         'Fireplace is running in Manual flame-height mode — restoring Thermostat mode ' +
         `(attempt ${this.manualCorrectionAttempts}/${max}).`,
       );
       await this.setTemperature(retained, true);
       await this.delay(5_000);
     } catch (err) {
-      this.log.warn(`Manual-mode correction failed: ${(err as Error).message}`);
+      this.warn(`Manual-mode correction failed: ${(err as Error).message}`);
     } finally {
       this.startStatusSubscription();
       this.correctingManualMode = false;
@@ -366,7 +374,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
         }
         if (outcome === 'soft-fail') {
           this.ignitionTracker.recordSoftFailure(elapsedMs, bits);
-          this.log.warn(
+          this.warn(
             `[ignite] Attempt ${attempt} of ${max}: ✗ soft-fail after ${Math.round(elapsedMs / 1000)}s — ` +
             `receiver gave up cleanly (bits=0x${bits}). Common on cold starts.`,
           );
@@ -410,7 +418,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     try {
       await this.guardFlameOff();
     } catch (err) {
-      this.log.warn(`[ignite] Post-abort shutoff failed: ${(err as Error).message}`);
+      this.warn(`[ignite] Post-abort shutoff failed: ${(err as Error).message}`);
     }
   }
 
@@ -516,7 +524,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
       this.sendCommand('313003');
       offSent = true;
     } catch {
-      this.log.warn('[shutdown] Initial GuardFlame Off send failed — will retry inside poll loop');
+      this.warn('[shutdown] Initial GuardFlame Off send failed — will retry inside poll loop');
     }
     const start = Date.now();
     const ceilingMs = FireplaceController.SHUTDOWN_CEILING_MS;
@@ -539,7 +547,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
           offSent = true;
           this.log.info('[shutdown] GuardFlame Off command resent after earlier failure');
         } catch {
-          this.log.warn('[shutdown] GuardFlame Off send still failing — will retry next tick');
+          this.warn('[shutdown] GuardFlame Off send still failing — will retry next tick');
         }
       }
       const responsePromise = this.waitForNextStatus(FireplaceController.STATUS_RESPONSE_TIMEOUT_MS);
@@ -554,10 +562,10 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
         this.log.info(`[shutdown] Confirmed off after ${elapsed}s`);
         return true;
       }
-      this.log.info(`[shutdown] Waiting for guard flame off at ${elapsed}s`);
+      this.log.debug(`[shutdown] Waiting for guard flame off at ${elapsed}s`);
     }
     const elapsedMs = Date.now() - start;
-    this.log.warn(
+    this.warn(
       `[shutdown] Did not confirm off within ${Math.round(ceilingMs / 1000)}s ceiling — ` +
       'guard flame may still be on. Emitting shutdownTimeout event.',
     );
@@ -627,7 +635,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
         }
       });
       this.client.on('error', (err) => {
-        this.log.debug('Socket error: ' + err.message);
+        this.warn('Socket error: ' + err.message);
         if (this.client && typeof(this.client.destroy) === 'function') {
           this.client.destroy();
         }
@@ -707,7 +715,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     // `setProps` in serviceController, but cached/restored state and
     // internal callers can still hand us higher values.
     if (temperature > FireplaceController.MAX_SAFE_TARGET_C) {
-      this.log.warn(
+      this.warn(
         `Target temperature ${temperature}°C exceeds safety cap of ` +
         `${FireplaceController.MAX_SAFE_TARGET_C}°C — clamping.`,
       );
@@ -742,7 +750,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     // temperature entirely — this plugin never puts the fireplace there. Any
     // caller asking for Manual gets the thermostat instead.
     if (mode === OperationMode.Manual) {
-      this.log.warn('Manual flame-height mode is not supported — using Temperature mode instead');
+      this.warn('Manual flame-height mode is not supported — using Temperature mode instead');
       mode = OperationMode.Temperature;
     }
     const currentMode = this.lastStatus?.mode || OperationMode.Off;
@@ -830,7 +838,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     // If a prior session ended in a hard lockout, block everything except
     // an explicit Off (which can't hurt and may help reconcile state).
     if (this.ignitionTracker.hasRecentHardLockout() && request.mode !== OperationMode.Off) {
-      this.log.warn(
+      this.warn(
         'Ignoring request — fireplace is in Mertik GV60 hard-lockout state. ' +
         'Physical intervention required to clear (cycle gas at the wall, paperclip-reset the WiFi module, ' +
         'or retry ignition from the handheld). Restart homebridge after recovery.',
