@@ -1,3 +1,4 @@
+import { createWarningLogger } from '../logging';
 import { IDeviceConfig } from '../models/deviceConfig';
 import EventEmitter from 'events';
 import net, { Socket } from 'net';
@@ -44,6 +45,7 @@ export interface IFireplaceEvents {
 }
 
 export class FireplaceController extends EventEmitter implements IFireplaceController, IFireplaceEvents {
+  private readonly warn = createWarningLogger(this.log);
   private readonly config: IDeviceConfig;
   private height = FlameHeight.Step11;
   private statusTimer: NodeJS.Timeout | undefined;
@@ -60,6 +62,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
   private igniting = false;
   private shuttingDown = false;
   private lostConnection = false;
+  private connectionLossReported = false;
   /**
    * True for the entire lifetime of an `igniteFireplace()` run — across all
    * attempts AND the waits between them. Unlike `igniting`, this is OUR
@@ -186,10 +189,11 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
 
     if (this.lastStatus) {
       // Security mechanisnm to turn off fireplace when we had contcat before.
-      this.lostConnection = !isReachable;
-      if (this.lostConnection){
+      if (!isReachable && !this.connectionLossReported) {
         this.log.error('Lost contact!');
+        this.connectionLossReported = true;
       }
+      this.lostConnection = !isReachable;
     }
 
     try {
@@ -207,6 +211,10 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     this.lastStatus = newStatus;
     this.emit('status', this.lastStatus);
     this.enforceNoManualMode(newStatus);
+    if (this.connectionLossReported) {
+      this.log.info('Connection restored');
+      this.connectionLossReported = false;
+    }
     if (this.lostConnection) {
       // Make sure to turn it off, as we are not sure which state we are in.
       this.guardFlameOff();
@@ -280,14 +288,14 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
       // Fall back to 20C (~68F) when the receiver has no retained setpoint,
       // matching the default used elsewhere for mode changes.
       const retained = status.targetTemperature > 0 ? status.targetTemperature : 20;
-      this.log.warn(
+      this.warn(
         'Fireplace is running in Manual flame-height mode — restoring Thermostat mode ' +
         `(attempt ${this.manualCorrectionAttempts}/${max}).`,
       );
       await this.setTemperature(retained, true);
       await this.delay(5_000);
     } catch (err) {
-      this.log.warn(`Manual-mode correction failed: ${(err as Error).message}`);
+      this.warn(`Manual-mode correction failed: ${(err as Error).message}`);
     } finally {
       this.startStatusSubscription();
       this.correctingManualMode = false;
@@ -366,7 +374,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
         }
         if (outcome === 'soft-fail') {
           this.ignitionTracker.recordSoftFailure(elapsedMs, bits);
-          this.log.warn(
+          this.warn(
             `[ignite] Attempt ${attempt} of ${max}: ✗ soft-fail after ${Math.round(elapsedMs / 1000)}s — ` +
             `receiver gave up cleanly (bits=0x${bits}). Common on cold starts.`,
           );
@@ -554,7 +562,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
         this.log.info(`[shutdown] Confirmed off after ${elapsed}s`);
         return true;
       }
-      this.log.info(`[shutdown] Waiting for guard flame off at ${elapsed}s`);
+      this.log.debug(`[shutdown] Waiting for guard flame off at ${elapsed}s`);
     }
     const elapsedMs = Date.now() - start;
     this.log.warn(
@@ -707,7 +715,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     // `setProps` in serviceController, but cached/restored state and
     // internal callers can still hand us higher values.
     if (temperature > FireplaceController.MAX_SAFE_TARGET_C) {
-      this.log.warn(
+      this.warn(
         `Target temperature ${temperature}°C exceeds safety cap of ` +
         `${FireplaceController.MAX_SAFE_TARGET_C}°C — clamping.`,
       );
@@ -742,7 +750,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     // temperature entirely — this plugin never puts the fireplace there. Any
     // caller asking for Manual gets the thermostat instead.
     if (mode === OperationMode.Manual) {
-      this.log.warn('Manual flame-height mode is not supported — using Temperature mode instead');
+      this.warn('Manual flame-height mode is not supported — using Temperature mode instead');
       mode = OperationMode.Temperature;
     }
     const currentMode = this.lastStatus?.mode || OperationMode.Off;

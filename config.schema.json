@@ -16,7 +16,7 @@
         "title": "Debug Mode",
         "type": "boolean",
         "default": false,
-        "description": "Enable to log every status poll while the fireplace is running. Idle (off) polls are never logged. When disabled, only status changes are logged."
+        "description": "Log every active status poll at info without Homebridge debug mode. Idle polls use Homebridge debug. When disabled, only meaningful state changes appear in the normal log."
       },
       "temperatureUnit": {
         "title": "Temperature Unit",

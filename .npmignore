@@ -17,12 +17,14 @@ images/
 # Documentation (README included automatically)
 DEPLOYMENT.md
 AGENTS.md
+WORKLOG.md
 
 # Logs
 *.log
 
 # Dependencies
 node_modules/
+test/
 
 # Build artifacts
 *.tgz

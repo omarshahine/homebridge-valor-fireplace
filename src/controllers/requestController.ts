@@ -1,3 +1,4 @@
+import { createWarningLogger } from '../logging';
 import { Logger } from 'homebridge';
 import { OperationMode } from '../models/operationMode';
 import { IRequest } from '../models/request';
@@ -14,6 +15,7 @@ export interface IRequestController {
 }
 
 export class RequestController implements IRequestController{
+  private readonly warn = createWarningLogger(this.log);
   private static MAX_RETRIES = 10;
   private static DEBOUNCE_MS = 10_000;
   private static RETRY_DELAY_MS = 90_000;
@@ -134,7 +136,7 @@ export class RequestController implements IRequestController{
         );
         this.scheduleRequest(request, RequestController.RETRY_DELAY_MS);
       } else {
-        this.log.warn(`Max retries (${RequestController.MAX_RETRIES}) reached, giving up`);
+        this.warn(`Max retries (${RequestController.MAX_RETRIES}) reached, giving up`);
         this.retryCount = 0;
       }
     } else {

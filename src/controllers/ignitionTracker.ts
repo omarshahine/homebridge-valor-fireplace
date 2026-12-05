@@ -1,3 +1,4 @@
+import { createWarningLogger } from '../logging';
 import * as fs from 'fs';
 import * as path from 'path';
 import { Logger } from 'homebridge';
@@ -45,6 +46,7 @@ export interface IgnitionAttempt {
 }
 
 export class IgnitionTracker {
+  private readonly warn = createWarningLogger(this.log);
   /** Auto-retries this many times before giving up. */
   static MAX_ATTEMPTS = 4;
   /** Wait this long for `guardFlameOn` or `igniting=0` after Ignite command. */
@@ -180,7 +182,7 @@ export class IgnitionTracker {
         }
       }
     } catch (err) {
-      this.log.warn(`IgnitionTracker: failed to read history (${(err as Error).message}); starting fresh`);
+      this.warn(`IgnitionTracker: failed to read history (${(err as Error).message}); starting fresh`);
       this.history = [];
     }
   }
@@ -193,7 +195,7 @@ export class IgnitionTracker {
       const payload = JSON.stringify({ history: this.history }, null, 2);
       fs.writeFileSync(this.filePath, payload);
     } catch (err) {
-      this.log.warn(`IgnitionTracker: failed to persist history (${(err as Error).message})`);
+      this.warn(`IgnitionTracker: failed to persist history (${(err as Error).message})`);
     }
   }
 }

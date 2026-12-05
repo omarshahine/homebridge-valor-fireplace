@@ -7,6 +7,7 @@ Homebridge plugin for Valor fireplaces with WiFi controllers (B6R-WME). Exposes 
 ```bash
 npm run build          # Compile TypeScript → dist/
 npm run lint           # ESLint with zero warnings allowed
+npm test               # Build and run Node.js logging regression tests
 npm run watch          # Build + link + nodemon for development
 ```
 
@@ -44,7 +45,7 @@ src/
 - **Ignition**: 40s async delay after ignite command; 30s for shutdown
 - **Temperature**: Always Celsius internally (0-36°C range). In Manual mode, flame height percentage is mapped to the 5-36 range for the slider.
 - **HomeKit mapping**: HeaterCooler service (heat only), ContactSensor for reachability, SwingMode for aux fan, LockPhysicalControls for parental lock (60s activation delay)
-- **No test suite** - no unit or integration tests exist
+- **Tests**: Node.js regression tests in `test/logging.test.cjs`, including fake-clock warning and safety logging checks. `npm test` builds and runs them; CI runs lint and tests on Node 20 and 22.
 
 ## Configuration
 

@@ -309,38 +309,20 @@ export class FireplacePlatformAccessory {
     return Math.min(max, Math.max(min, target));
   }
 
-  /**
-   * The fireplace is idle when it is off and no ignition or shutdown sequence
-   * is running. Nothing about an idle fireplace changes between polls except
-   * the room temperature, so recurring logs while idle are pure noise.
-   */
-  private isIdle(status: FireplaceStatus): boolean {
-    return (
-      status.mode === OperationMode.Off &&
-      !status.igniting &&
-      !status.shuttingDown &&
-      !status.guardFlameOn
-    );
-  }
-
   private logStatus(status: FireplaceStatus) {
     const formattedStatus = this.formatStatus(status);
-    const idle = this.isIdle(status);
-    // While idle, ambient temperature drift alone would emit a "Status changed"
-    // line every poll, so compare on everything but the room temperature.
-    const key = idle ? this.formatStatus(status, false) : formattedStatus;
+    // Ambient temperature drift is routine even while the burner is running.
+    const key = this.formatStatus(status, false);
     const first = this.lastStatusKey === undefined;
     const statusChanged = !first && this.lastStatusKey !== key;
     this.lastStatusKey = key;
 
-    // Log on first status and on changes. Repeat polls are only logged at info
-    // level in debug mode, and only while the fireplace is doing something —
-    // otherwise they go to the debug channel (visible with homebridge -D).
     if (first) {
       this.platform.log.info(`Initial status - ${formattedStatus}`);
     } else if (statusChanged) {
       this.platform.log.info(`Status changed - ${formattedStatus}`);
-    } else if (this.platform.debugMode && !idle) {
+    } else if (this.platform.debugMode && (status.mode !== OperationMode.Off
+      || status.igniting || status.shuttingDown || status.guardFlameOn)) {
       this.platform.log.info(`Status update - ${formattedStatus}`);
     } else {
       this.platform.log.debug(`Status update - ${formattedStatus}`);
