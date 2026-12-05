@@ -1,7 +1,8 @@
 import { Logger } from 'homebridge';
+import { performance } from 'node:perf_hooks';
 
 /** Log the first occurrence immediately, then at most once per five minutes. */
-export function createWarningLogger(log: Logger, now = Date.now): (message: string) => void {
+export function createWarningLogger(log: Logger, now = () => performance.now()): (message: string) => void {
   const lastWarnings = new Map<string, number>();
   return (message: string) => {
     const time = now();

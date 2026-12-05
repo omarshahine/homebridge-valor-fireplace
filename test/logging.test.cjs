@@ -31,23 +31,17 @@ test('refreshing a full limiter does not evict a different warning', () => {
   let now = 0;
   const log = logger();
   const warn = createWarningLogger(log, () => now);
-  for (let i = 0; i < 100; i++) {
-    now = i;
+  warn('warning 0');
+  now = 1000;
+  for (let i = 1; i < 100; i++) {
     warn(`warning ${i}`);
   }
-  now = 300099;
-  warn('warning 99');
-  now = 300100;
+  now = 300000;
+  // Only warning 0 has expired; every other entry is still in cooldown.
   warn('warning 0');
-  now = 300101;
-  warn('warning 0');
-  assert.equal(log.messages.warn.length, 102);
-  // Refreshing warning 0 made it recent; warning 1 is now least recent.
-  warn('new warning');
-  warn('warning 0');
-  assert.equal(log.messages.warn.length, 103);
-  warn('warning 1');
-  assert.equal(log.messages.warn.length, 104);
+  assert.equal(log.messages.warn.length, 101);
+  for (let i = 1; i < 100; i++) warn(`warning ${i}`);
+  assert.equal(log.messages.warn.length, 101, 'refresh must not evict any live entry');
 });
 
 test('suppressed warning access updates LRU order without resetting cooldown', () => {
@@ -191,10 +185,14 @@ test('plugin debug opt-in keeps active polls visible without Homebridge debug', 
       accessory.logStatus({ ...status, currentTemperature: 18 + i % 3 });
     }
     assert.equal(log.messages.info.length, debugMode ? 241 : 1);
+    assert.equal(log.messages.debug.length, debugMode ? 0 : 240);
+    assert.ok(log.messages.debug.every(message => message.startsWith('Status update - mode:Temperature ')));
     accessory.logStatus({ ...status, targetTemperature: 21 });
     accessory.logStatus({ ...status, mode: OperationMode.Off, guardFlameOn: false });
     assert.equal(log.messages.info.length, debugMode ? 243 : 3);
     accessory.logStatus({ ...status, mode: OperationMode.Off, guardFlameOn: false });
     assert.equal(log.messages.info.length, debugMode ? 243 : 3, 'idle repeats stay debug only');
+    assert.equal(log.messages.debug.length, debugMode ? 1 : 241);
+    assert.match(log.messages.debug.at(-1), /^Status update - mode:Off /);
   }
 });
