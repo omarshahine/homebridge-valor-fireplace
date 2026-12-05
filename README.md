@@ -64,7 +64,7 @@ Add the following to your Homebridge `config.json`:
 | Key | Required | Description |
 |-----|----------|-------------|
 | `platform` | Yes | Must be `"ValorFireplace"` |
-| `debug` | No | Include routine status polls in the Homebridge debug log (requires Homebridge debug mode, default: false). Meaningful state changes are always logged |
+| `debug` | No | Log every active status poll at info without Homebridge debug mode (default: false). Idle polls use Homebridge debug. Meaningful state changes are always logged |
 | `temperatureUnit` | No | Temperature unit for logs: `"C"` for Celsius, `"F"` for Fahrenheit (default: `"C"`) |
 | `fireplaces` | Yes | Array of fireplace configurations |
 | `name` | Yes | Display name for the fireplace (also used as serial number) |

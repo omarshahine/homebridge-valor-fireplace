@@ -25,7 +25,7 @@ export class ValorPlatform implements DynamicPlatformPlugin {
   // this is used to track restored cached accessories
   public readonly accessories: PlatformAccessory[] = [];
 
-  // Include routine status polls on the Homebridge debug channel
+  // Opt in to routine active status polls without Homebridge debug mode
   public readonly debugMode: boolean;
 
   // Temperature unit - 'C' for Celsius, 'F' for Fahrenheit
@@ -40,7 +40,7 @@ export class ValorPlatform implements DynamicPlatformPlugin {
     this.temperatureUnit = this.config.temperatureUnit === 'F' ? 'F' : 'C';
     this.log.debug('Finished initializing platform:', this.config.name);
     if (this.debugMode) {
-      this.log.debug('Status polling diagnostics enabled (requires Homebridge debug mode)');
+      this.log.info('Debug mode enabled - active status polls will be logged');
     }
     this.log.info(`Temperature unit: ${this.temperatureUnit === 'F' ? 'Fahrenheit' : 'Celsius'}`);
 

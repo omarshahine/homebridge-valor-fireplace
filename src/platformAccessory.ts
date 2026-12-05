@@ -321,7 +321,10 @@ export class FireplacePlatformAccessory {
       this.platform.log.debug(`Initial status - ${formattedStatus}`);
     } else if (statusChanged) {
       this.platform.log.info(`Status changed - ${formattedStatus}`);
-    } else if (this.platform.debugMode) {
+    } else if (this.platform.debugMode && (status.mode !== OperationMode.Off
+      || status.igniting || status.shuttingDown || status.guardFlameOn)) {
+      this.platform.log.info(`Status update - ${formattedStatus}`);
+    } else {
       this.platform.log.debug(`Status update - ${formattedStatus}`);
     }
   }

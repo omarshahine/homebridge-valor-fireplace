@@ -16,7 +16,7 @@
         "title": "Debug Mode",
         "type": "boolean",
         "default": false,
-        "description": "Include routine status polls on the Homebridge debug channel. Requires Homebridge debug mode. Meaningful state changes are always logged."
+        "description": "Log every active status poll at info without Homebridge debug mode. Idle polls use Homebridge debug. When disabled, only meaningful state changes appear in the normal log."
       },
       "temperatureUnit": {
         "title": "Temperature Unit",

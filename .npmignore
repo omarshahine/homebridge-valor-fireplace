@@ -23,6 +23,7 @@ AGENTS.md
 
 # Dependencies
 node_modules/
+test/
 
 # Build artifacts
 *.tgz

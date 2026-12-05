@@ -10,7 +10,7 @@ export function createWarningLogger(log: Logger, now = Date.now): (message: stri
       return;
     }
     // Bound memory if errors contain many distinct details.
-    if (lastWarnings.size >= 100) {
+    if (previous === undefined && lastWarnings.size >= 100) {
       lastWarnings.delete(lastWarnings.keys().next().value!);
     }
     lastWarnings.set(message, time);

@@ -190,7 +190,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     if (this.lastStatus) {
       // Security mechanisnm to turn off fireplace when we had contcat before.
       if (!isReachable && !this.connectionLossReported) {
-        this.warn('Lost contact!');
+        this.log.error('Lost contact!');
         this.connectionLossReported = true;
       }
       this.lostConnection = !isReachable;
@@ -199,7 +199,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     try {
       this.sendCommand('303303');
     } catch {
-      this.warn('Failed to refresh!');
+      this.log.error('Failed to refresh!');
     }
   }
 
@@ -565,7 +565,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
       this.log.debug(`[shutdown] Waiting for guard flame off at ${elapsed}s`);
     }
     const elapsedMs = Date.now() - start;
-    this.warn(
+    this.log.warn(
       `[shutdown] Did not confirm off within ${Math.round(ceilingMs / 1000)}s ceiling — ` +
       'guard flame may still be on. Emitting shutdownTimeout event.',
     );
@@ -635,7 +635,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
         }
       });
       this.client.on('error', (err) => {
-        this.warn('Socket error: ' + err.message);
+        this.log.debug('Socket error: ' + err.message);
         if (this.client && typeof(this.client.destroy) === 'function') {
           this.client.destroy();
         }
@@ -838,7 +838,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     // If a prior session ended in a hard lockout, block everything except
     // an explicit Off (which can't hurt and may help reconcile state).
     if (this.ignitionTracker.hasRecentHardLockout() && request.mode !== OperationMode.Off) {
-      this.warn(
+      this.log.warn(
         'Ignoring request — fireplace is in Mertik GV60 hard-lockout state. ' +
         'Physical intervention required to clear (cycle gas at the wall, paperclip-reset the WiFi module, ' +
         'or retry ignition from the handheld). Restart homebridge after recovery.',
