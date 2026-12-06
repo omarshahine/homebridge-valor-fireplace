@@ -308,27 +308,32 @@ test('temperature HomeKit state follows confirmed burner output', () => {
 });
 
 
-test('package packing rebuilds a stale entry point', () => {
+test('package packing rebuilds a stale entry point without platform-specific shims or cleanup', t => {
   const fs = require('node:fs');
   const path = require('node:path');
   const os = require('node:os');
-  const { execFileSync } = require('node:child_process');
+  const spawn = t.mock.method(require('node:child_process'), 'execFileSync');
+  const symlink = t.mock.method(fs, 'symlinkSync');
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'valor-pack-'));
   const root = path.resolve(__dirname, '..');
   for (const file of ['package.json', 'tsconfig.json', 'src']) {
     fs.cpSync(path.join(root, file), path.join(fixture, file), { recursive: true });
   }
-  fs.symlinkSync(path.join(root, 'node_modules'), path.join(fixture, 'node_modules'), 'dir');
+  fs.symlinkSync(path.join(root, 'node_modules'), path.join(fixture, 'node_modules'), 'junction');
   fs.mkdirSync(path.join(fixture, 'dist'));
   fs.writeFileSync(path.join(fixture, 'dist/index.js'), '// stale sentinel');
   try {
-    execFileSync('npm', ['pack', '--json'], { cwd: fixture, stdio: 'pipe' });
+    require('node:child_process').execFileSync(process.execPath, [process.env.npm_execpath, 'pack', '--json'],
+      { cwd: fixture, stdio: 'pipe' });
     assert.doesNotMatch(fs.readFileSync(path.join(fixture, 'dist/index.js'), 'utf8'), /stale sentinel/);
     assert.ok(fs.existsSync(path.join(fixture, 'dist/controllers/fireplaceController.js')));
+    assert.equal(symlink.mock.calls[0].arguments[2], 'junction');
+    assert.equal(spawn.mock.calls[0].arguments[0], process.execPath);
   } finally {
-    if (process.platform === 'darwin') execFileSync('/usr/bin/trash', [fixture]);
-    else fs.rmSync(fixture, { recursive: true, force: true });
+    fs.rmSync(fixture, { recursive: true, force: true });
   }
+  assert.equal(spawn.mock.callCount(), 1, 'cleanup must not spawn a platform utility');
+  assert.equal(fs.existsSync(fixture), false);
 });
 
 test('publish verification retries missing and wrong versions and rejects exhaustion', async () => {
@@ -374,4 +379,61 @@ test('fresh ongoing ignition at the deadline still records a hard lockout', asyn
     delay: async ms => { now += ms; },
     waitForNextStatus: async () => ({ igniting: true, guardFlameOn: false }) });
   assert.equal(await controller.waitForIgnitionOutcome(1, 4), 'hard-fail');
+});
+
+
+test('a rejected On cannot replace a newer Off or postpone its debounce timer', async () => {
+  const { RequestController } = require('../dist/controllers/requestController');
+  let rejectOn;
+  const requests = [];
+  const controller = new RequestController(logger(), {
+    abortIgnition: () => {},
+    request: request => {
+      requests.push(request);
+      if (requests.length === 1) return new Promise((_, reject) => { rejectOn = reject; });
+      return Promise.resolve(true);
+    },
+  });
+  try {
+    controller.setMode(OperationMode.Temperature);
+    const inFlight = controller.sendRequest(controller.currentRequest());
+    controller.setMode(OperationMode.Off);
+    const offTimer = controller.sendTask;
+    rejectOn(new Error('synthetic transport failure'));
+    await inFlight;
+    assert.equal(controller.busy, false);
+    assert.equal(controller.currentRequest().mode, OperationMode.Off);
+    assert.equal(controller.sendTask, offTimer, 'preserve the newer debounce deadline');
+    await controller.sendRequest(controller.currentRequest());
+    assert.deepEqual(requests.map(request => request.mode), [OperationMode.Temperature, OperationMode.Off]);
+  } finally {
+    controller.clearScheduledTask();
+  }
+});
+
+test('controllers sharing storage restore unknown ignition independently', async t => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const storage = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'valor-history-'));
+  t.mock.method(FireplaceController.prototype, 'startStatusSubscription', () => {});
+  t.after(() => fs.rmSync(storage, { recursive: true, force: true }));
+  const makeController = ip => new FireplaceController(logger(), { context: { device: { ip } } },
+    { api: { user: { storagePath: () => storage } } });
+  const first = makeController('192.0.2.10');
+  const second = makeController('192.0.2.20');
+  first.ignitionTracker.recordAttemptStart(1, 4, 'synthetic');
+  first.ignitionTracker.recordUnknown(90000, '0000');
+  second.ignitionTracker.recordAttemptStart(1, 4, 'synthetic');
+  second.ignitionTracker.recordSuccess(10000, '0080');
+  const restartedFirst = makeController('192.0.2.10');
+  const restartedSecond = makeController('192.0.2.20');
+  let ignites = 0;
+  restartedFirst.sendCommand = () => { ignites++; };
+  restartedFirst.waitForIgnitionOutcome = async () => 'success';
+  assert.equal(await restartedFirst.igniteFireplace(), false);
+  assert.equal(ignites, 0);
+  assert.equal(restartedSecond.ignitionOutcomeUnknown, false);
+  restartedFirst.processStatusResponse('0'.repeat(106));
+  assert.equal(await restartedFirst.igniteFireplace(), true);
+  assert.equal(ignites, 1);
 });

@@ -126,6 +126,7 @@ export class RequestController implements IRequestController{
     }
     this.log.debug(`Request: ${JSON.stringify(request)}`);
     this.busy = true;
+    const scheduledAtStart = this.scheduledRequest;
     let success = false;
     try {
       success = await this.fireplace.request(request);
@@ -134,6 +135,12 @@ export class RequestController implements IRequestController{
     } finally {
       this.busy = false;
     }
+    // A newer command already includes merged fields from this request.
+    // Keep its values and timer, especially when Off supersedes a failed On.
+    if (this.scheduledRequest && this.scheduledRequest !== scheduledAtStart) {
+      return;
+    }
+    this.scheduledRequest = undefined;
     if (!success) {
       this.retryCount++;
       if (this.retryCount <= RequestController.MAX_RETRIES) {
@@ -149,6 +156,5 @@ export class RequestController implements IRequestController{
     } else {
       this.retryCount = 0;
     }
-    this.scheduledRequest = undefined;
   }
 }

@@ -166,7 +166,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     super();
     this.config = this.accessory.context.device;
     const storagePath = this.platform?.api?.user?.storagePath?.();
-    this.ignitionTracker = new IgnitionTracker(this.log, storagePath);
+    this.ignitionTracker = new IgnitionTracker(this.log, storagePath, this.config.ip);
     this.ignitionOutcomeUnknown = this.ignitionTracker.getHistory().slice(-1)[0]?.outcome === 'unknown';
     this.startStatusSubscription();
   }
@@ -326,7 +326,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
    *
    * Logs each attempt as `[ignite] Attempt N of M` so the failure pattern
    * is visible in `homebridge.log` after the fact. Persists every outcome
-   * to `<storagePath>/valor-ignition-history.json` for postmortem use even
+   * to receiver-specific ignition history for postmortem use even
    * if the homebridge log rotates.
    */
   private async igniteFireplace(): Promise<boolean> {
