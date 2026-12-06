@@ -319,6 +319,11 @@ test('package packing rebuilds a stale entry point without platform-specific shi
   for (const file of ['package.json', 'tsconfig.json', 'src', '.npmignore', 'scripts', '.nvmrc']) {
     fs.cpSync(path.join(root, file), path.join(fixture, file), { recursive: true });
   }
+  for (const privateFile of ['.claude/sentinel.json', '.cursor/sentinel.md', 'AGENTS.md', 'test/sentinel.cjs']) {
+    const sentinel = path.join(fixture, privateFile);
+    fs.mkdirSync(path.dirname(sentinel), { recursive: true });
+    fs.writeFileSync(sentinel, 'synthetic private packaging sentinel');
+  }
   fs.symlinkSync(path.join(root, 'node_modules'), path.join(fixture, 'node_modules'), 'junction');
   fs.mkdirSync(path.join(fixture, 'dist'));
   fs.writeFileSync(path.join(fixture, 'dist/index.js'), '// stale sentinel');
@@ -332,6 +337,9 @@ test('package packing rebuilds a stale entry point without platform-specific shi
       assert.ok(files.has(`dist/${module}.js`), `tarball must contain compiled ${module}`);
     }
     assert.ok(!files.has('.nvmrc'), 'tarball must omit the development Node configuration');
+    assert.ok(!files.has('AGENTS.md'), 'tarball must omit private repository instructions');
+    assert.ok([...files].every(file => !/^(\.claude|\.cursor)\//.test(file)),
+      'tarball must omit private agent and editor files');
     assert.ok([...files].every(file => !/^(scripts|src|test|node_modules)\//.test(file)),
       'tarball must omit source and development tooling');
     assert.doesNotMatch(fs.readFileSync(path.join(fixture, 'dist/index.js'), 'utf8'), /stale sentinel/);
@@ -612,5 +620,71 @@ test('a new On with an unknown ignition outcome retries after fresh settled stat
     assert.equal(queue.currentRequest(), undefined);
   } finally {
     queue.clearScheduledTask();
+  }
+});
+
+
+test('an Active write replaces a retained Off even when cached receiver mode is Temperature', async () => {
+  const { RequestController } = require('../dist/controllers/requestController');
+  const accessory = Object.create(FireplacePlatformAccessory.prototype);
+  const characteristics = new Map();
+  const characteristic = name => {
+    if (!characteristics.has(name)) characteristics.set(name, {
+      value: 1, onGet() { return this; }, onSet(setter) { this.setter = setter; return this; },
+    });
+    return characteristics.get(name);
+  };
+  const sent = [];
+  accessory.platform = { log: logger(), Characteristic: {
+    Active: { ACTIVE: 1, INACTIVE: 0 }, TargetHeaterCoolerState: { AUTO: 0, HEAT: 1 },
+  } };
+  accessory.service = new Proxy({}, { get: (_, name) => () => characteristic(name) });
+  accessory.getStatus = () => ({ mode: OperationMode.Temperature, guardFlameOn: true });
+  accessory.auxFanEnabled = true;
+  accessory.request = new RequestController(logger(), { abortIgnition: () => {},
+    request: async request => { sent.push(request.mode); return request.mode !== OperationMode.Off; } });
+  try {
+    accessory.subscribeService();
+    characteristic('activeCharacteristic').setter(0);
+    await accessory.request.sendRequest(accessory.request.currentRequest());
+    assert.equal(accessory.request.currentRequest().mode, OperationMode.Off);
+    characteristic('activeCharacteristic').setter(1);
+    assert.equal(accessory.request.currentRequest().mode, OperationMode.Temperature);
+    await accessory.request.sendRequest(accessory.request.currentRequest());
+    assert.deepEqual(sent, [OperationMode.Off, OperationMode.Temperature]);
+  } finally {
+    accessory.request.clearScheduledTask();
+  }
+});
+
+test('a same-mode On stays queued while a controller-initiated shutdown is pending', async () => {
+  const { RequestController } = require('../dist/controllers/requestController');
+  const fireplace = Object.create(FireplaceController.prototype);
+  let finishShutdown;
+  let ignites = 0;
+  Object.assign(fireplace, { log: logger(), lastStatus: { mode: OperationMode.Temperature, guardFlameOn: true },
+    pendingShutdown: new Promise(resolve => { finishShutdown = resolve; }),
+    ignitionTracker: { hasRecentHardLockout: () => false },
+    startStatusSubscription: () => {}, stopStatusSubscription: () => {}, delay: async () => {},
+    setTemperature: async () => {}, igniteFireplace: async () => { ignites++; return true; } });
+  const queue = new RequestController(logger(), fireplace);
+  const delays = [];
+  const schedule = queue.scheduleRequest.bind(queue);
+  queue.scheduleRequest = (request, delay = 10000) => { delays.push(delay); schedule(request, delay); };
+  try {
+    queue.setMode(OperationMode.Temperature);
+    await queue.sendRequest(queue.currentRequest());
+    assert.equal(queue.currentRequest().mode, OperationMode.Temperature);
+    assert.equal(delays.at(-1), 90000);
+    assert.equal(ignites, 0);
+    fireplace.lastStatus = { mode: OperationMode.Off, guardFlameOn: false };
+    finishShutdown(true);
+    fireplace.pendingShutdown = undefined;
+    await queue.sendRequest(queue.currentRequest());
+    assert.equal(ignites, 1);
+    assert.equal(queue.currentRequest(), undefined);
+  } finally {
+    queue.clearScheduledTask();
+    finishShutdown(true);
   }
 });

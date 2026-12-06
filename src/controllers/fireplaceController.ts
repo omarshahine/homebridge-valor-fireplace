@@ -798,8 +798,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     }
     // Transitional hardware state is a temporary refusal, not an exhausted
     // local ignition sequence. Keep the request queued until it settles.
-    if (OperationModeUtils.needsIgnite(mode)
-      && (this.ignitionOutcomeUnknown || this.lastStatus?.igniting || this.lastStatus?.shuttingDown || this.pendingShutdown)) {
+    if (this.shouldDeferOn(mode)) {
       this.log.debug('Receiver state is unknown or transitioning; defer requested On until settled status');
       return false;
     }
@@ -903,7 +902,17 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     return succeeds;
   }
 
+  private shouldDeferOn(mode: OperationMode): boolean {
+    return OperationModeUtils.needsIgnite(mode)
+      && !!(this.ignitionOutcomeUnknown || this.lastStatus?.igniting || this.lastStatus?.shuttingDown || this.pendingShutdown);
+  }
+
   private async applyRequest(request: IRequest, currentMode: OperationMode): Promise<boolean> {
+    // A matching cached mode cannot satisfy On while a shutdown is still
+    // pending. Defer before the same-mode shortcut or any merged commands.
+    if (request.mode !== undefined && this.shouldDeferOn(request.mode)) {
+      return false;
+    }
     let succeeds = true;
     if (request.mode === OperationMode.Off) {
       succeeds = await this.guardFlameOff();

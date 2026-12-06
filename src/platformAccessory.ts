@@ -86,7 +86,7 @@ export class FireplacePlatformAccessory {
         const status = this.getStatus();
         if (
           (value === this.platform.Characteristic.Active.ACTIVE &&
-            status.mode === OperationMode.Off) ||
+            (status.mode === OperationMode.Off || this.request.currentRequest()?.mode === OperationMode.Off)) ||
           value === this.platform.Characteristic.Active.INACTIVE
         ) {
           this.request.setMode(
