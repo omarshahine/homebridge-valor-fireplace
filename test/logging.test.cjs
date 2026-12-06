@@ -437,3 +437,103 @@ test('controllers sharing storage restore unknown ignition independently', async
   assert.equal(await restartedFirst.igniteFireplace(), true);
   assert.equal(ignites, 1);
 });
+
+
+test('the Active characteristic forwards explicit Off while cached mode is Off during ignition', () => {
+  const { RequestController } = require('../dist/controllers/requestController');
+  const accessory = Object.create(FireplacePlatformAccessory.prototype);
+  const characteristics = new Map();
+  const characteristic = name => {
+    if (!characteristics.has(name)) characteristics.set(name, {
+      value: 1, onGet() { return this; }, onSet(setter) { this.setter = setter; return this; },
+    });
+    return characteristics.get(name);
+  };
+  let aborted = 0;
+  accessory.platform = { log: logger(), Characteristic: {
+    Active: { ACTIVE: 1, INACTIVE: 0 }, TargetHeaterCoolerState: { AUTO: 0, HEAT: 1 },
+  } };
+  accessory.service = new Proxy({}, { get: (_, name) => () => characteristic(name) });
+  accessory.getStatus = () => ({ mode: OperationMode.Off, igniting: true, guardFlameOn: false });
+  accessory.auxFanEnabled = true;
+  accessory.request = new RequestController(logger(), { abortIgnition: () => { aborted++; } });
+  try {
+    accessory.subscribeService();
+    characteristic('activeCharacteristic').setter(0);
+    assert.equal(aborted, 1);
+    assert.equal(accessory.request.currentRequest().mode, OperationMode.Off);
+  } finally {
+    accessory.request.clearScheduledTask();
+  }
+});
+
+test('shutdown waits through a fresh still-igniting packet until ignition and pilot clear', async t => {
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  const controller = Object.create(FireplaceController.prototype);
+  let polls = 0;
+  Object.assign(controller, { log: logger(), sendCommand: () => {}, emit: () => {},
+    delay: async ms => { now += ms; },
+    waitForNextStatus: async () => ({ guardFlameOn: false, igniting: ++polls === 1 }) });
+  assert.equal(await controller.guardFlameOff(), true);
+  assert.equal(polls, 2, 'an unlit pilot during ignition is not shutdown confirmation');
+});
+
+test('an On during shutdown retries after settling and can be superseded by Off', async () => {
+  const { RequestController } = require('../dist/controllers/requestController');
+  const fireplace = Object.create(FireplaceController.prototype);
+  let ignites = 0;
+  Object.assign(fireplace, { log: logger(), lastStatus: { mode: OperationMode.Off,
+    guardFlameOn: false, shuttingDown: true }, ignitionTracker: { hasRecentHardLockout: () => false },
+    abortIgnition: () => {}, stopStatusSubscription: () => {}, startStatusSubscription: () => {},
+    delay: async () => {}, setTemperature: async () => {},
+    igniteFireplace: async function () {
+      if (this.lastStatus.shuttingDown) return false;
+      ignites++;
+      return true;
+    }, guardFlameOff: async () => true });
+  const queue = new RequestController(logger(), fireplace);
+  const delays = [];
+  const schedule = queue.scheduleRequest.bind(queue);
+  queue.scheduleRequest = (request, delay = 10000) => {
+    delays.push(delay);
+    schedule(request, delay);
+  };
+  try {
+    queue.setMode(OperationMode.Temperature);
+    await queue.sendRequest(queue.currentRequest());
+    assert.equal(ignites, 0);
+    assert.equal(queue.currentRequest().mode, OperationMode.Temperature);
+    assert.equal(delays.at(-1), 90000);
+    fireplace.lastStatus.shuttingDown = false;
+    await queue.sendRequest(queue.currentRequest());
+    assert.equal(ignites, 1, 'the deferred On runs after the receiver settles');
+    fireplace.lastStatus.shuttingDown = true;
+    queue.setMode(OperationMode.Temperature);
+    await queue.sendRequest(queue.currentRequest());
+    queue.setMode(OperationMode.Off);
+    fireplace.lastStatus.shuttingDown = false;
+    await queue.sendRequest(queue.currentRequest());
+    assert.equal(ignites, 1, 'Off replaces a pending deferred On');
+  } finally {
+    queue.clearScheduledTask();
+  }
+});
+
+test('legacy hard lockout is restored on upgrade and scoped history takes precedence', t => {
+  const { IgnitionTracker } = require('../dist/controllers/ignitionTracker');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const storage = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'valor-legacy-'));
+  t.after(() => fs.rmSync(storage, { recursive: true, force: true }));
+  const legacy = new IgnitionTracker(logger(), storage);
+  legacy.recordAttemptStart(1, 4, 'synthetic');
+  legacy.recordHardLockout(90000, '0010');
+  const receiver = new IgnitionTracker(logger(), storage, '192.0.2.30');
+  assert.equal(receiver.hasRecentHardLockout(), true, 'legacy safety state survives upgrade');
+  receiver.recordAttemptStart(1, 4, 'synthetic');
+  receiver.recordSuccess(10000, '0080');
+  assert.equal(new IgnitionTracker(logger(), storage).hasRecentHardLockout(), true);
+  assert.equal(new IgnitionTracker(logger(), storage, '192.0.2.30').hasRecentHardLockout(), false,
+    'scoped recovery takes precedence over obsolete shared lockout');
+});

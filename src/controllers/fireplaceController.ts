@@ -521,7 +521,8 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
 
   /**
    * Send the GuardFlame Off command and wait — by polling status, not a
-   * blind delay — until the receiver confirms `guardFlameOn` is clear.
+   * blind delay — until the receiver confirms both `guardFlameOn` and
+   * `igniting` are clear.
    *
    * Returns `true` on confirmed shutdown, `false` if we hit the
    * `SHUTDOWN_CEILING_MS` ceiling without confirmation. On timeout,
@@ -584,7 +585,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
       }
       const s = await responsePromise;
       const elapsed = Math.round((Date.now() - start) / 1000);
-      if (s && !s.guardFlameOn) {
+      if (s && !s.guardFlameOn && !s.igniting) {
         this.log.info(`[shutdown] Confirmed off after ${elapsed}s`);
         return true;
       }
@@ -787,6 +788,13 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
       // would make requestController queue a retry storm.
       this.log.debug('Ignore — ignition sequence already in progress!');
       return true;
+    }
+    // Transitional hardware state is a temporary refusal, not an exhausted
+    // local ignition sequence. Keep the request queued until it settles.
+    if (OperationModeUtils.needsIgnite(mode)
+      && (this.lastStatus?.igniting || this.lastStatus?.shuttingDown || this.pendingShutdown)) {
+      this.log.debug('Receiver is transitioning; defer requested On until settled status');
+      return false;
     }
     let ignited = false;
     if (OperationModeUtils.needsIgnite(mode) && currentMode === OperationMode.Off && !this.lastStatus?.guardFlameOn) {
