@@ -688,3 +688,108 @@ test('a same-mode On stays queued while a controller-initiated shutdown is pendi
     finishShutdown(true);
   }
 });
+
+
+function activeSetterHarness(fireplace) {
+  const { RequestController } = require('../dist/controllers/requestController');
+  const accessory = Object.create(FireplacePlatformAccessory.prototype);
+  const characteristics = new Map();
+  const characteristic = name => {
+    if (!characteristics.has(name)) characteristics.set(name, {
+      value: 1, onGet(getter) { this.getter = getter; return this; },
+      onSet(setter) { this.setter = setter; return this; },
+    });
+    return characteristics.get(name);
+  };
+  accessory.platform = { log: logger(), Characteristic: {
+    Active: { ACTIVE: 1, INACTIVE: 0 }, TargetHeaterCoolerState: { AUTO: 0, HEAT: 1 },
+  }, api: { hap: { HapStatusError: class extends Error {}, HAPStatus: {
+    SERVICE_COMMUNICATION_FAILURE: -70402, RESOURCE_BUSY: -70403,
+  } } } };
+  accessory.service = new Proxy({}, { get: (_, name) => () => characteristic(name) });
+  accessory.fireplace = fireplace;
+  accessory.auxFanEnabled = true;
+  accessory.request = new RequestController(logger(), fireplace);
+  accessory.subscribeService();
+  return { accessory, active: characteristic('activeCharacteristic') };
+}
+
+test('real Active Off replaces a retained On while receiver status is unreachable', async () => {
+  let reachable = false;
+  let aborts = 0;
+  const delivered = [];
+  const { accessory, active } = activeSetterHarness({
+    reachable: () => reachable, status: () => ({ mode: OperationMode.Off }),
+    abortIgnition: () => { aborts++; }, request: async request => {
+      if (!reachable) return false;
+      delivered.push(request.mode);
+      return true;
+    },
+  });
+  try {
+    accessory.request.setMode(OperationMode.Temperature);
+    await accessory.request.sendRequest(accessory.request.currentRequest());
+    assert.equal(accessory.request.currentRequest().mode, OperationMode.Temperature);
+    assert.throws(() => active.getter(), 'the real status getter must fail while unreachable');
+    assert.doesNotThrow(() => active.setter(0));
+    assert.equal(aborts, 1);
+    assert.equal(accessory.request.currentRequest().mode, OperationMode.Off);
+    reachable = true;
+    await accessory.request.sendRequest(accessory.request.currentRequest());
+    assert.deepEqual(delivered, [OperationMode.Off], 'recovery must never deliver the canceled On');
+  } finally {
+    accessory.request.clearScheduledTask();
+  }
+});
+
+test('real Active On is retained during a controller-initiated shutdown with cached Temperature', async () => {
+  const fireplace = Object.create(FireplaceController.prototype);
+  let finishShutdown;
+  let ignites = 0;
+  Object.assign(fireplace, { log: logger(), lastStatus: { mode: OperationMode.Temperature, guardFlameOn: true },
+    reachable: () => true, pendingShutdown: new Promise(resolve => { finishShutdown = resolve; }),
+    ignitionTracker: { hasRecentHardLockout: () => false },
+    startStatusSubscription: () => {}, stopStatusSubscription: () => {}, delay: async () => {},
+    setTemperature: async () => {}, igniteFireplace: async () => { ignites++; return true; } });
+  const { accessory, active } = activeSetterHarness(fireplace);
+  try {
+    assert.equal(accessory.request.currentRequest(), undefined, 'shutdown has no queued Off');
+    active.setter(1);
+    assert.equal(accessory.request.currentRequest().mode, OperationMode.Temperature);
+    await accessory.request.sendRequest(accessory.request.currentRequest());
+    assert.equal(accessory.request.currentRequest().mode, OperationMode.Temperature);
+    assert.equal(ignites, 0);
+    fireplace.lastStatus = { mode: OperationMode.Off, guardFlameOn: false };
+    finishShutdown(true);
+    fireplace.pendingShutdown = undefined;
+    await accessory.request.sendRequest(accessory.request.currentRequest());
+    assert.equal(ignites, 1);
+    assert.equal(accessory.request.currentRequest(), undefined);
+  } finally {
+    accessory.request.clearScheduledTask();
+    finishShutdown(true);
+  }
+});
+
+test('actual checkout npm pack contains only runtime output and public package metadata', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { execFileSync } = require('node:child_process');
+  const destination = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'valor-actual-pack-'));
+  try {
+    const packed = execFileSync(process.execPath, [process.env.npm_execpath, 'pack', '--json',
+      '--pack-destination', destination], { cwd: path.resolve(__dirname, '..'), stdio: 'pipe' });
+    const files = JSON.parse(packed.toString())[0].files.map(file => file.path);
+    const metadata = new Set(['package.json', 'config.schema.json', 'README.md', 'LICENSE', 'CHANGELOG.md']);
+    for (const file of files) {
+      assert.ok(metadata.has(file) || /^dist\/.+\.(?:js(?:\.map)?|d\.ts(?:\.map)?)$/.test(file),
+        `unexpected published file: ${file}`);
+    }
+    for (const file of [...metadata, 'dist/index.js', 'dist/controllers/fireplaceController.js',
+      'dist/controllers/requestController.js', 'dist/controllers/serviceController.js']) {
+      assert.ok(files.includes(file), `missing published file: ${file}`);
+    }
+  } finally {
+    fs.rmSync(destination, { recursive: true, force: true });
+  }
+});

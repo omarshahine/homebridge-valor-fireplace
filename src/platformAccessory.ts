@@ -83,12 +83,12 @@ export class FireplacePlatformAccessory {
       .onGet(() => this.activeValue(this.getStatus()))
       .onSet((value) => {
         this.platform.log.debug('activeCharacteristic onSet');
-        const status = this.getStatus();
-        if (
-          (value === this.platform.Characteristic.Active.ACTIVE &&
-            (status.mode === OperationMode.Off || this.request.currentRequest()?.mode === OperationMode.Off)) ||
-          value === this.platform.Characteristic.Active.INACTIVE
-        ) {
+        // Writes express intent; cached mode or reachability must not discard them.
+        if (value === this.platform.Characteristic.Active.INACTIVE) {
+          this.request.setMode(OperationMode.Off);
+          return;
+        }
+        if (value === this.platform.Characteristic.Active.ACTIVE) {
           this.request.setMode(
             OperationModeUtils.ofActive(
               this.platform,
