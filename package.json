@@ -21,12 +21,20 @@
     "homebridge": "^1.6.0 || ^2.0.0"
   },
   "main": "dist/index.js",
+  "files": [
+    "dist/",
+    "config.schema.json",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
   "scripts": {
     "test": "npm run build && node --test test/logging.test.cjs",
     "lint": "eslint src --max-warnings=0",
     "watch": "npm run build && npm link && nodemon",
     "build": "rimraf ./dist && tsc",
-    "prepublishOnly": "npm run lint && npm run build"
+    "prepack": "npm run build",
+    "prepublishOnly": "npm run lint"
   },
   "keywords": [
     "homebridge-plugin",

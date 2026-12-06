@@ -3,6 +3,7 @@ src/
 tsconfig.json
 nodemon.json
 .eslintrc
+eslint.config.mjs
 
 # Development files
 .github/
@@ -32,3 +33,7 @@ test/
 
 # Environment
 .env
+
+# Development and release tooling
+scripts/
+.nvmrc

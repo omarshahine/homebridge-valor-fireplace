@@ -61,6 +61,8 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
    */
   private igniting = false;
   private shuttingDown = false;
+  private pendingShutdown?: Promise<boolean>;
+  private ignitionOutcomeUnknown = false;
   private lostConnection = false;
   private connectionLossReported = false;
   /**
@@ -164,7 +166,8 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     super();
     this.config = this.accessory.context.device;
     const storagePath = this.platform?.api?.user?.storagePath?.();
-    this.ignitionTracker = new IgnitionTracker(this.log, storagePath);
+    this.ignitionTracker = new IgnitionTracker(this.log, storagePath, this.config.ip);
+    this.ignitionOutcomeUnknown = this.ignitionTracker.getHistory().slice(-1)[0]?.outcome === 'unknown';
     this.startStatusSubscription();
   }
 
@@ -204,11 +207,19 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
   }
 
   private processStatusResponse(response: string) {
+    // Validate every field parsed by FireplaceStatus before accepting contact
+    // or notifying transition waiters. Unparsed protocol fields stay opaque.
+    const parsedFields = response.slice(14, 25) + response.slice(28, 36) + response.slice(-2);
+    if (response.length !== FireplaceController.STATUS_PACKET_LENGTH || !/^[0-9a-f]+$/i.test(parsedFields)) {
+      this.log.debug('Ignoring malformed receiver status');
+      return;
+    }
     const newStatus = new FireplaceStatus(response);
     this.lastContact = new Date();
     this.igniting = newStatus.igniting;
     this.shuttingDown = newStatus.shuttingDown;
     this.lastStatus = newStatus;
+    this.ignitionOutcomeUnknown = false;
     this.emit('status', this.lastStatus);
     this.enforceNoManualMode(newStatus);
     if (this.connectionLossReported) {
@@ -322,7 +333,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
    *
    * Logs each attempt as `[ignite] Attempt N of M` so the failure pattern
    * is visible in `homebridge.log` after the fact. Persists every outcome
-   * to `<storagePath>/valor-ignition-history.json` for postmortem use even
+   * to receiver-specific ignition history for postmortem use even
    * if the homebridge log rotates.
    */
   private async igniteFireplace(): Promise<boolean> {
@@ -336,6 +347,10 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
         'Manual intervention required (cycle gas at the wall, paperclip-reset the WiFi module, ' +
         'or retry ignition from the handheld). Restart homebridge after recovery to clear this state.',
       );
+      return false;
+    }
+    if (this.ignitionOutcomeUnknown || this.lastStatus?.igniting || this.lastStatus?.shuttingDown) {
+      this.log.warn('[ignite] Receiver state is unconfirmed or transitioning; waiting for fresh settled status before ignition');
       return false;
     }
     this.ignitionAbortRequested = false;
@@ -371,6 +386,12 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
           );
           this.emit('lockout', false);
           return true;
+        }
+        if (outcome === 'unknown') {
+          this.ignitionOutcomeUnknown = true;
+          this.ignitionTracker.recordUnknown(elapsedMs, bits);
+          this.log.warn('[ignite] No fresh receiver confirmation; stopping retries until fresh status arrives');
+          return false;
         }
         if (outcome === 'soft-fail') {
           this.ignitionTracker.recordSoftFailure(elapsedMs, bits);
@@ -430,11 +451,16 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
    *  - `'soft-fail'`: `igniting` cleared back to 0 but no flame. Receiver
    *    gave up cleanly. Worth retrying.
    *  - `'hard-fail'`: `IGNITION_TIMEOUT_MS` elapsed with `igniting` still
-   *    set. Receiver is locked out; only manual reset clears this.
+   *    set in the final fresh response. Receiver needs manual reset.
+   *  - `'unknown'`: final poll did not receive fresh status. Stop retries
+   *    without asserting a confirmed hardware lockout.
    */
-  private async waitForIgnitionOutcome(attempt: number, max: number): Promise<'success' | 'soft-fail' | 'hard-fail' | 'aborted'> {
+  private async waitForIgnitionOutcome(attempt: number, max: number): Promise<
+    'success' | 'soft-fail' | 'hard-fail' | 'aborted' | 'unknown'
+  > {
     const start = Date.now();
     const timeoutMs = IgnitionTracker.IGNITION_TIMEOUT_MS;
+    let lastPollConfirmedIgniting = false;
     while (Date.now() - start < timeoutMs) {
       // Bail mid-attempt the instant the user asks to stop — don't run the
       // full ignition window before honoring an Off.
@@ -455,6 +481,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
         this.log.debug('[ignite] Status request during ignite wait failed (will retry)');
       }
       const s = await responsePromise;
+      lastPollConfirmedIgniting = !!s?.igniting;
       if (!s) {
         continue;
       }
@@ -473,7 +500,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
         `[ignite] Attempt ${attempt}/${max}: still igniting at ${Math.round((Date.now() - start) / 1000)}s (bits=0x${s.statusBitsHex})`,
       );
     }
-    return 'hard-fail';
+    return lastPollConfirmedIgniting ? 'hard-fail' : 'unknown';
   }
 
   /**
@@ -501,7 +528,8 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
 
   /**
    * Send the GuardFlame Off command and wait — by polling status, not a
-   * blind delay — until the receiver confirms `guardFlameOn` is clear.
+   * blind delay — until the receiver confirms both `guardFlameOn` and
+   * `igniting` are clear.
    *
    * Returns `true` on confirmed shutdown, `false` if we hit the
    * `SHUTDOWN_CEILING_MS` ceiling without confirmation. On timeout,
@@ -512,11 +540,17 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
    * older 30s blind delay observed only ~4s of headroom on a real 26s
    * shutdown — slightly slower cycles would miss without anyone noticing.
    */
-  private async guardFlameOff(): Promise<boolean> {
-    if (this.shuttingDown) {
-      this.log.debug('Ignore already shutting down!');
-      return true;
+  private guardFlameOff(): Promise<boolean> {
+    if (this.pendingShutdown) {
+      return this.pendingShutdown;
     }
+    this.pendingShutdown = this.confirmShutdown().finally(() => {
+      this.pendingShutdown = undefined;
+    });
+    return this.pendingShutdown;
+  }
+
+  private async confirmShutdown(): Promise<boolean> {
     this.log.info('GuardFlame Off');
     this.shuttingDown = true;
     let offSent = false;
@@ -558,7 +592,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
       }
       const s = await responsePromise;
       const elapsed = Math.round((Date.now() - start) / 1000);
-      if (s && !s.guardFlameOn) {
+      if (s && !s.guardFlameOn && !s.igniting) {
         this.log.info(`[shutdown] Confirmed off after ${elapsed}s`);
         return true;
       }
@@ -582,8 +616,8 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
    *   const s = await responsePromise;
    *
    * without racing the response. If no event arrives in `timeoutMs`,
-   * resolves with the current `lastStatus` (which may be stale or
-   * undefined) — the caller decides what to do with stale data.
+   * resolves with undefined. Transition confirmation must never use a stale
+   * packet as evidence of the current receiver state.
    *
    * Ported from `valor-fireplace-cli` v1.1.0 — replaces a fixed 500ms
    * delay that risked reading stale `lastStatus` under slow network
@@ -602,7 +636,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
         resolve(s);
       };
       const handler = (s: FireplaceStatus) => finish(s);
-      const timer = setTimeout(() => finish(this.lastStatus), timeoutMs);
+      const timer = setTimeout(() => finish(undefined), timeoutMs);
       this.once('status', handler);
     });
   }
@@ -762,6 +796,12 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
       this.log.debug('Ignore — ignition sequence already in progress!');
       return true;
     }
+    // Transitional hardware state is a temporary refusal, not an exhausted
+    // local ignition sequence. Keep the request queued until it settles.
+    if (this.shouldDeferOn(mode)) {
+      this.log.debug('Receiver state is unknown or transitioning; defer requested On until settled status');
+      return false;
+    }
     let ignited = false;
     if (OperationModeUtils.needsIgnite(mode) && currentMode === OperationMode.Off && !this.lastStatus?.guardFlameOn) {
       this.log.info('Ignite fireplace');
@@ -787,7 +827,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     // command entirely and left the fireplace burning on a fixed flame with
     // HomeKit still showing a thermostat setpoint (observed 2026-09-05).
     const liveMode = this.lastStatus?.mode || OperationMode.Off;
-    if (!ignited && liveMode === mode) {
+    if (!ignited && liveMode === mode && mode !== OperationMode.Off) {
       this.log.debug('Ignore same mode!');
       return true;
     }
@@ -802,8 +842,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
         await this.setTemperature(targetTemperature, ignited);
         break;
       case OperationMode.Off:
-        await this.guardFlameOff();
-        break;
+        return this.guardFlameOff();
     }
     return true;
   }
@@ -863,9 +902,21 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     return succeeds;
   }
 
+  private shouldDeferOn(mode: OperationMode): boolean {
+    return OperationModeUtils.needsIgnite(mode)
+      && !!(this.ignitionOutcomeUnknown || this.lastStatus?.igniting || this.lastStatus?.shuttingDown || this.pendingShutdown);
+  }
+
   private async applyRequest(request: IRequest, currentMode: OperationMode): Promise<boolean> {
+    // A matching cached mode cannot satisfy On while a shutdown is still
+    // pending. Defer before the same-mode shortcut or any merged commands.
+    if (request.mode !== undefined && this.shouldDeferOn(request.mode)) {
+      return false;
+    }
     let succeeds = true;
-    if (request.mode !== undefined
+    if (request.mode === OperationMode.Off) {
+      succeeds = await this.guardFlameOff();
+    } else if (request.mode !== undefined
       && request.mode !== currentMode) {
       succeeds = await this.setMode(request);
     } else if (request.temperature !== undefined) {

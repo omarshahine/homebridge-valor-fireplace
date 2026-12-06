@@ -92,3 +92,14 @@ This project is not affiliated with, authorized, maintained, sponsored, or endor
 ## License
 
 MIT
+
+## Development
+
+Runtime support remains as declared in `engines.node`. Development tools require
+Node 20.19+, 22.13+, or 24+ because ESLint 10 requires these newer patch versions.
+Use Node 24 (`nvm use`) for development and publishing. CI tests the Node 20.19.0
+and 22.13.0 development minimums and Node 24. Publishing uses Node 24 with npm
+11.5.1 or newer for trusted publishing.
+
+`npm pack` rebuilds `dist` through `prepack`. `npm publish` also runs lint before
+packing. No manually generated `dist` directory is needed.

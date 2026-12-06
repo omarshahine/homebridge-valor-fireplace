@@ -1,5 +1,6 @@
 import { createWarningLogger } from '../logging';
 import * as fs from 'fs';
+import { createHash } from 'crypto';
 import * as path from 'path';
 import { Logger } from 'homebridge';
 
@@ -27,11 +28,12 @@ import { Logger } from 'homebridge';
  * restarts and log rotations, and expose the consecutive-failure count
  * to the controller's circuit breaker.
  *
- * Persistence file: `<storagePath>/valor-ignition-history.json`. The
+ * Persistence files: `valor-ignition-history-<receiver hash>.json` under the
+ * storage path. Legacy unscoped history is a conservative fallback. The
  * previous all-in-memory approach lost every diagnostic the moment
  * homebridge rotated its log.
  */
-export type AttemptOutcome = 'pending' | 'success' | 'soft-fail' | 'hard-fail' | 'aborted';
+export type AttemptOutcome = 'pending' | 'success' | 'soft-fail' | 'hard-fail' | 'aborted' | 'unknown';
 
 export interface IgnitionAttempt {
   id: number;
@@ -63,10 +65,15 @@ export class IgnitionTracker {
   constructor(
     private readonly log: Logger,
     storagePath?: string,
+    receiverIdentity?: string,
   ) {
     if (storagePath) {
-      this.filePath = path.join(storagePath, 'valor-ignition-history.json');
-      this.load();
+      const legacyPath = path.join(storagePath, 'valor-ignition-history.json');
+      const suffix = receiverIdentity ? '-' + createHash('sha256').update(receiverIdentity).digest('hex') : '';
+      this.filePath = path.join(storagePath, `valor-ignition-history${suffix}.json`);
+      // Legacy history has no receiver identity. Preserve its safety state
+      // conservatively until each receiver has its own persisted history.
+      this.load(fs.existsSync(this.filePath) ? this.filePath : legacyPath);
     } else {
       this.log.debug('IgnitionTracker: no storagePath provided, running in-memory only');
     }
@@ -98,6 +105,11 @@ export class IgnitionTracker {
   /** Caller observed a soft failure (igniting cleared back to 0, no flame). */
   recordSoftFailure(durationMs: number, finalStatusBits: string): void {
     this.complete('soft-fail', durationMs, finalStatusBits);
+  }
+
+  /** Receiver stopped responding; no hardware lockout has been confirmed. */
+  recordUnknown(durationMs: number, finalStatusBits: string): void {
+    this.complete('unknown', durationMs, finalStatusBits);
   }
 
   /** Caller observed a hard lockout (igniting bit stuck at 1 past timeout). */
@@ -152,7 +164,7 @@ export class IgnitionTracker {
     return this.history;
   }
 
-  private complete(outcome: 'success' | 'soft-fail' | 'hard-fail' | 'aborted', durationMs: number, finalBits: string) {
+  private complete(outcome: 'success' | 'soft-fail' | 'hard-fail' | 'aborted' | 'unknown', durationMs: number, finalBits: string) {
     if (!this.current) {
       return;
     }
@@ -168,17 +180,17 @@ export class IgnitionTracker {
     this.persist();
   }
 
-  private load() {
-    if (!this.filePath) {
+  private load(historyPath: string) {
+    if (!historyPath) {
       return;
     }
     try {
-      if (fs.existsSync(this.filePath)) {
-        const raw = fs.readFileSync(this.filePath, 'utf-8');
+      if (fs.existsSync(historyPath)) {
+        const raw = fs.readFileSync(historyPath, 'utf-8');
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed.history)) {
           this.history = parsed.history;
-          this.log.debug(`IgnitionTracker: loaded ${this.history.length} historical attempts from ${this.filePath}`);
+          this.log.debug(`IgnitionTracker: loaded ${this.history.length} historical attempts from ${historyPath}`);
         }
       }
     } catch (err) {
