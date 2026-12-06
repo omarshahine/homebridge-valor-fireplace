@@ -316,15 +316,24 @@ test('package packing rebuilds a stale entry point without platform-specific shi
   const symlink = t.mock.method(fs, 'symlinkSync');
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'valor-pack-'));
   const root = path.resolve(__dirname, '..');
-  for (const file of ['package.json', 'tsconfig.json', 'src']) {
+  for (const file of ['package.json', 'tsconfig.json', 'src', '.npmignore', 'scripts', '.nvmrc']) {
     fs.cpSync(path.join(root, file), path.join(fixture, file), { recursive: true });
   }
   fs.symlinkSync(path.join(root, 'node_modules'), path.join(fixture, 'node_modules'), 'junction');
   fs.mkdirSync(path.join(fixture, 'dist'));
   fs.writeFileSync(path.join(fixture, 'dist/index.js'), '// stale sentinel');
   try {
-    require('node:child_process').execFileSync(process.execPath, [process.env.npm_execpath, 'pack', '--json'],
+    const packed = require('node:child_process').execFileSync(process.execPath, [process.env.npm_execpath, 'pack', '--json'],
       { cwd: fixture, stdio: 'pipe' });
+    const files = new Set(JSON.parse(packed.toString())[0].files.map(file => file.path));
+    for (const module of ['index', 'logging', 'platform', 'platformAccessory', 'controllers/fireplaceController',
+      'controllers/requestController', 'controllers/serviceController', 'controllers/ignitionTracker',
+      'models/fireplaceStatus', 'models/operationMode', 'models/temperatureRange']) {
+      assert.ok(files.has(`dist/${module}.js`), `tarball must contain compiled ${module}`);
+    }
+    assert.ok(!files.has('.nvmrc'), 'tarball must omit the development Node configuration');
+    assert.ok([...files].every(file => !/^(scripts|src|test|node_modules)\//.test(file)),
+      'tarball must omit source and development tooling');
     assert.doesNotMatch(fs.readFileSync(path.join(fixture, 'dist/index.js'), 'utf8'), /stale sentinel/);
     assert.ok(fs.existsSync(path.join(fixture, 'dist/controllers/fireplaceController.js')));
     assert.equal(symlink.mock.calls[0].arguments[2], 'junction');
@@ -536,4 +545,72 @@ test('legacy hard lockout is restored on upgrade and scoped history takes preced
   assert.equal(new IgnitionTracker(logger(), storage).hasRecentHardLockout(), true);
   assert.equal(new IgnitionTracker(logger(), storage, '192.0.2.30').hasRecentHardLockout(), false,
     'scoped recovery takes precedence over obsolete shared lockout');
+});
+
+
+test('malformed receiver fields cannot clear unknown ignition or confirm a transition', async () => {
+  const { IgnitionTracker } = require('../dist/controllers/ignitionTracker');
+  const valid = '0'.repeat(106);
+  const malformed = [];
+  for (const [offset, replacement] of [[16, 'gggg'], [14, 'zz'], [24, 'z'], [28, 'zzzz'], [32, 'zzzz'], [104, 'zz']]) {
+    malformed.push(valid.slice(0, offset) + replacement + valid.slice(offset + replacement.length));
+  }
+  malformed.push(valid.slice(1), valid + '0');
+  for (const packet of malformed) {
+    const controller = new EventEmitter();
+    Object.setPrototypeOf(controller, FireplaceController.prototype);
+    const cached = { mode: OperationMode.Off, guardFlameOn: false, igniting: false };
+    const contact = new Date(0);
+    let events = 0;
+    Object.assign(controller, { log: logger(), ignitionTracker: new IgnitionTracker(logger()),
+      ignitionOutcomeUnknown: true, lastStatus: cached, lastContact: contact,
+      enforceNoManualMode: () => {}, sendCommand: () => assert.fail('unexpected ignition'),
+    });
+    controller.on('status', () => { events++; });
+    const confirmation = controller.waitForNextStatus(1);
+    controller.processStatusResponse(packet);
+    assert.equal(await confirmation, undefined);
+    assert.equal(controller.lastStatus, cached);
+    assert.equal(controller.lastContact, contact);
+    assert.equal(controller.ignitionOutcomeUnknown, true);
+    assert.equal(events, 0);
+    assert.equal(await controller.igniteFireplace(), false);
+    const fresh = controller.waitForNextStatus(1);
+    controller.processStatusResponse(valid);
+    assert.equal(await fresh, controller.lastStatus);
+    assert.equal(controller.ignitionOutcomeUnknown, false);
+    assert.equal(events, 1);
+  }
+});
+
+test('a new On with an unknown ignition outcome retries after fresh settled status', async () => {
+  const { RequestController } = require('../dist/controllers/requestController');
+  const fireplace = Object.create(FireplaceController.prototype);
+  let ignites = 0;
+  Object.assign(fireplace, { log: logger(), ignitionOutcomeUnknown: true,
+    lastStatus: { mode: OperationMode.Off, guardFlameOn: false, igniting: false, shuttingDown: false },
+    ignitionTracker: { hasRecentHardLockout: () => false }, emit: () => {}, enforceNoManualMode: () => {},
+    stopStatusSubscription: () => {}, startStatusSubscription: () => {}, delay: async () => {},
+    setTemperature: async () => {}, igniteFireplace: async function () {
+      if (this.ignitionOutcomeUnknown) return false;
+      ignites++;
+      return true;
+    } });
+  const queue = new RequestController(logger(), fireplace);
+  const delays = [];
+  const schedule = queue.scheduleRequest.bind(queue);
+  queue.scheduleRequest = (request, delay = 10000) => { delays.push(delay); schedule(request, delay); };
+  try {
+    queue.setMode(OperationMode.Temperature);
+    await queue.sendRequest(queue.currentRequest());
+    assert.equal(ignites, 0);
+    assert.equal(queue.currentRequest().mode, OperationMode.Temperature);
+    assert.equal(delays.at(-1), 90000);
+    fireplace.processStatusResponse('0'.repeat(106));
+    await queue.sendRequest(queue.currentRequest());
+    assert.equal(ignites, 1);
+    assert.equal(queue.currentRequest(), undefined);
+  } finally {
+    queue.clearScheduledTask();
+  }
 });

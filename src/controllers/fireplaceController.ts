@@ -207,6 +207,13 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
   }
 
   private processStatusResponse(response: string) {
+    // Validate every field parsed by FireplaceStatus before accepting contact
+    // or notifying transition waiters. Unparsed protocol fields stay opaque.
+    const parsedFields = response.slice(14, 25) + response.slice(28, 36) + response.slice(-2);
+    if (response.length !== FireplaceController.STATUS_PACKET_LENGTH || !/^[0-9a-f]+$/i.test(parsedFields)) {
+      this.log.debug('Ignoring malformed receiver status');
+      return;
+    }
     const newStatus = new FireplaceStatus(response);
     this.lastContact = new Date();
     this.igniting = newStatus.igniting;
@@ -792,8 +799,8 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     // Transitional hardware state is a temporary refusal, not an exhausted
     // local ignition sequence. Keep the request queued until it settles.
     if (OperationModeUtils.needsIgnite(mode)
-      && (this.lastStatus?.igniting || this.lastStatus?.shuttingDown || this.pendingShutdown)) {
-      this.log.debug('Receiver is transitioning; defer requested On until settled status');
+      && (this.ignitionOutcomeUnknown || this.lastStatus?.igniting || this.lastStatus?.shuttingDown || this.pendingShutdown)) {
+      this.log.debug('Receiver state is unknown or transitioning; defer requested On until settled status');
       return false;
     }
     let ignited = false;
