@@ -126,7 +126,14 @@ export class RequestController implements IRequestController{
     }
     this.log.debug(`Request: ${JSON.stringify(request)}`);
     this.busy = true;
-    const success = await this.fireplace.request(request);
+    let success = false;
+    try {
+      success = await this.fireplace.request(request);
+    } catch (err) {
+      this.warn(`Fireplace request failed: ${(err as Error).message}`);
+    } finally {
+      this.busy = false;
+    }
     if (!success) {
       this.retryCount++;
       if (this.retryCount <= RequestController.MAX_RETRIES) {
@@ -143,6 +150,5 @@ export class RequestController implements IRequestController{
       this.retryCount = 0;
     }
     this.scheduledRequest = undefined;
-    this.busy = false;
   }
 }

@@ -31,7 +31,7 @@ import { Logger } from 'homebridge';
  * previous all-in-memory approach lost every diagnostic the moment
  * homebridge rotated its log.
  */
-export type AttemptOutcome = 'pending' | 'success' | 'soft-fail' | 'hard-fail' | 'aborted';
+export type AttemptOutcome = 'pending' | 'success' | 'soft-fail' | 'hard-fail' | 'aborted' | 'unknown';
 
 export interface IgnitionAttempt {
   id: number;
@@ -100,6 +100,11 @@ export class IgnitionTracker {
     this.complete('soft-fail', durationMs, finalStatusBits);
   }
 
+  /** Receiver stopped responding; no hardware lockout has been confirmed. */
+  recordUnknown(durationMs: number, finalStatusBits: string): void {
+    this.complete('unknown', durationMs, finalStatusBits);
+  }
+
   /** Caller observed a hard lockout (igniting bit stuck at 1 past timeout). */
   recordHardLockout(durationMs: number, finalStatusBits: string): void {
     this.complete('hard-fail', durationMs, finalStatusBits);
@@ -152,7 +157,7 @@ export class IgnitionTracker {
     return this.history;
   }
 
-  private complete(outcome: 'success' | 'soft-fail' | 'hard-fail' | 'aborted', durationMs: number, finalBits: string) {
+  private complete(outcome: 'success' | 'soft-fail' | 'hard-fail' | 'aborted' | 'unknown', durationMs: number, finalBits: string) {
     if (!this.current) {
       return;
     }

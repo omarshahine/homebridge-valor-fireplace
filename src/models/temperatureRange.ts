@@ -1,6 +1,7 @@
 export class TemperatureRangeUtils {
   public static toBits(value: number) : string {
-    const temperature = value * 10;
+    // The receiver accepts tenths; round before splitting the wire fields.
+    const temperature = Math.round(value * 10);
     const degrees = Math.floor(temperature / 16) * 100;
     const decimals = (temperature % 16);
     const startDecimalsBit = decimals > 0 ? 30 : 0;

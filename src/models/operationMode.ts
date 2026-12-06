@@ -24,12 +24,15 @@ export class OperationModeUtils {
     platform: ValorPlatform,
     mode: OperationMode,
     guardFlameOn: boolean,
+    burnerOutput = 0,
   ): CharacteristicValue {
     // Every branch below assigns, including default, so no initializer is needed.
     let state: CharacteristicValue;
     switch (mode) {
       case OperationMode.Temperature:
-        state = platform.Characteristic.CurrentHeaterCoolerState.IDLE;
+        state = guardFlameOn && burnerOutput > 0
+          ? platform.Characteristic.CurrentHeaterCoolerState.HEATING
+          : platform.Characteristic.CurrentHeaterCoolerState.IDLE;
         break;
       case OperationMode.Eco:
       case OperationMode.Manual:

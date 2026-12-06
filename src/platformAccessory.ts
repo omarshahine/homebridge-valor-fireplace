@@ -257,12 +257,14 @@ export class FireplacePlatformAccessory {
         this.platform,
         requestedMode,
         status.guardFlameOn,
+        status.burnerOutput,
       );
     }
     return OperationModeUtils.toHeatingCoolerState(
       this.platform,
       status.mode,
       status.guardFlameOn,
+      status.burnerOutput,
     );
   }
 

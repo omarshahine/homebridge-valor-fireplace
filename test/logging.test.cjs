@@ -196,3 +196,182 @@ test('plugin debug opt-in keeps active polls visible without Homebridge debug', 
     assert.match(log.messages.debug.at(-1), /^Status update - mode:Off /);
   }
 });
+
+
+test('controller safety-cap warning is throttled at its real call site', async t => {
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  const log = logger();
+  const controller = Object.create(FireplaceController.prototype);
+  Object.assign(controller, { log, warn: createWarningLogger(log, () => now),
+    lastStatus: { mode: OperationMode.Temperature }, setTemperatureValue: async () => {} });
+  await controller.setTemperature(30);
+  now = 299999;
+  await controller.setTemperature(30);
+  assert.equal(log.messages.warn.length, 1);
+  now = 300000;
+  await controller.setTemperature(30);
+  assert.equal(log.messages.warn.length, 2);
+});
+
+test('shutdown callers join confirmation even when hardware reports shutting down', async () => {
+  const controller = Object.create(FireplaceController.prototype);
+  let release;
+  const commands = [];
+  Object.assign(controller, { log: logger(), shuttingDown: true, emit: () => {},
+    sendCommand: c => commands.push(c), delay: () => new Promise(r => { release = r; }),
+    waitForNextStatus: async () => ({ guardFlameOn: false }) });
+  let settled = 0;
+  const first = controller.guardFlameOff().then(v => { settled++; return v; });
+  const second = controller.guardFlameOff().then(v => { settled++; return v; });
+  await Promise.resolve();
+  assert.equal(settled, 0, 'shutdown must not report success before confirmation');
+  release();
+  assert.deepEqual(await Promise.all([first, second]), [true, true]);
+  assert.equal(commands.filter(c => c === '303303').length, 1, 'one shared confirmation loop');
+});
+
+test('fractional temperatures encode identically to rounded integer tenths', () => {
+  const { TemperatureRangeUtils } = require('../dist/models/temperatureRange');
+  for (const value of [20.04, 20.06, 20.15, 25.599, 26.49]) {
+    const encoded = TemperatureRangeUtils.toBits(value);
+    assert.equal(encoded, TemperatureRangeUtils.toBits(Math.round(value * 10) / 10));
+    assert.match(encoded, /^[0-9a-f]{5}$/i);
+  }
+});
+
+test('rejected requests release the queue and retry through the failure path', async () => {
+  const { RequestController } = require('../dist/controllers/requestController');
+  const controller = new RequestController(logger(), {
+    request: async () => { throw new Error('synthetic transport failure'); },
+  });
+  const scheduled = [];
+  controller.scheduleRequest = (request, delay) => scheduled.push({ request, delay });
+  const request = { temperature: 20 };
+  await controller.sendRequest(request);
+  assert.equal(controller.busy, false);
+  assert.deepEqual(scheduled, [{ request, delay: 90000 }]);
+  controller.fireplace.request = async () => true;
+  await controller.sendRequest(request);
+  assert.equal(controller.retryCount, 0);
+});
+
+test('status timeout never substitutes a stale receiver packet', async () => {
+  const controller = new EventEmitter();
+  controller.lastStatus = { guardFlameOn: true, igniting: false };
+  assert.equal(await FireplaceController.prototype.waitForNextStatus.call(controller, 1), undefined);
+  assert.equal(controller.listenerCount('status'), 0);
+});
+
+test('unconfirmed ignition is distinct from hard lockout and blocks retries until fresh status', async () => {
+  const { IgnitionTracker } = require('../dist/controllers/ignitionTracker');
+  const controller = Object.create(FireplaceController.prototype);
+  let attempts = 0;
+  Object.assign(controller, { log: logger(), ignitionTracker: new IgnitionTracker(logger()),
+    sendCommand: () => { attempts++; }, waitForIgnitionOutcome: async () => 'unknown',
+    emit: () => {}, ignitionAbortRequested: false });
+  assert.equal(await controller.igniteFireplace(), false);
+  assert.equal(controller.ignitionTracker.getHistory()[0].outcome, 'unknown');
+  assert.equal(controller.isLockoutActive(), false);
+  assert.equal(attempts, 1);
+  assert.equal(await controller.igniteFireplace(), false);
+  assert.equal(attempts, 1, 'unknown state must not start another attempt');
+  controller.enforceNoManualMode = () => {};
+  controller.processStatusResponse('0'.repeat(106));
+  controller.waitForIgnitionOutcome = async () => 'success';
+  assert.equal(await controller.igniteFireplace(), true);
+  assert.equal(attempts, 2);
+});
+
+test('ignition timeout without a final fresh response is unknown', async t => {
+  const { IgnitionTracker } = require('../dist/controllers/ignitionTracker');
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  const controller = Object.create(FireplaceController.prototype);
+  Object.assign(controller, { log: logger(), sendCommand: () => {},
+    delay: async ms => { now += ms; },
+    waitForNextStatus: async ms => { now += ms; return undefined; } });
+  assert.equal(await controller.waitForIgnitionOutcome(1, IgnitionTracker.MAX_ATTEMPTS), 'unknown');
+});
+
+
+test('temperature HomeKit state follows confirmed burner output', () => {
+  const accessory = Object.create(FireplacePlatformAccessory.prototype);
+  accessory.platform = { Characteristic: { CurrentHeaterCoolerState: { IDLE: 1, HEATING: 2, INACTIVE: 0 } } };
+  accessory.request = { currentRequest: () => undefined };
+  const status = { mode: OperationMode.Temperature, guardFlameOn: true, burnerOutput: 128 };
+  assert.equal(accessory.heaterCoolerStateValue(status), 2);
+  assert.equal(accessory.heaterCoolerStateValue({ ...status, burnerOutput: 0 }), 1);
+  assert.equal(accessory.heaterCoolerStateValue({ ...status, guardFlameOn: false }), 1);
+  accessory.request.currentRequest = () => ({ mode: OperationMode.Temperature });
+  assert.equal(accessory.heaterCoolerStateValue(status), 2);
+});
+
+
+test('package packing rebuilds a stale entry point', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const os = require('node:os');
+  const { execFileSync } = require('node:child_process');
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'valor-pack-'));
+  const root = path.resolve(__dirname, '..');
+  for (const file of ['package.json', 'tsconfig.json', 'src']) {
+    fs.cpSync(path.join(root, file), path.join(fixture, file), { recursive: true });
+  }
+  fs.symlinkSync(path.join(root, 'node_modules'), path.join(fixture, 'node_modules'), 'dir');
+  fs.mkdirSync(path.join(fixture, 'dist'));
+  fs.writeFileSync(path.join(fixture, 'dist/index.js'), '// stale sentinel');
+  try {
+    execFileSync('npm', ['pack', '--json'], { cwd: fixture, stdio: 'pipe' });
+    assert.doesNotMatch(fs.readFileSync(path.join(fixture, 'dist/index.js'), 'utf8'), /stale sentinel/);
+    assert.ok(fs.existsSync(path.join(fixture, 'dist/controllers/fireplaceController.js')));
+  } finally {
+    if (process.platform === 'darwin') execFileSync('/usr/bin/trash', [fixture]);
+    else fs.rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test('publish verification retries missing and wrong versions and rejects exhaustion', async () => {
+  const { verifyPublished } = require('../scripts/verify-published.cjs');
+  const calls = [];
+  const results = [new Error('not propagated'), '2.0.0', '2.1.8'];
+  const query = (name, version) => {
+    calls.push([name, version]);
+    const result = results.shift();
+    if (result instanceof Error) throw result;
+    return result;
+  };
+  let waits = 0;
+  await verifyPublished('v2.1.8', query, async () => { waits++; });
+  assert.deepEqual(calls, Array(3).fill(['homebridge-valor-fireplace', '2.1.8']));
+  assert.equal(waits, 2);
+  await assert.rejects(verifyPublished('v2.1.8', () => '2.0.0', async () => {}), /not available/);
+});
+
+test('CI exercises ESLint-compatible development minimums without narrowing runtime support', () => {
+  const fs = require('node:fs');
+  const pkg = require('../package.json');
+  const workflow = fs.readFileSync(require('node:path').join(__dirname, '../.github/workflows/build.yml'), 'utf8');
+  assert.match(workflow, /20\.19\.0/);
+  assert.match(workflow, /22\.13\.0/);
+  assert.match(pkg.engines.node, /20\.18\.0/);
+});
+
+
+test('Off request propagates an unconfirmed shutdown even when mode already reads Off', async () => {
+  const controller = Object.create(FireplaceController.prototype);
+  Object.assign(controller, { guardFlameOff: async () => false, delay: async () => {},
+    lastStatus: { mode: OperationMode.Off }, log: logger() });
+  assert.equal(await controller.applyRequest({ mode: OperationMode.Off }, OperationMode.Off), false);
+  assert.equal(await controller.setMode({ mode: OperationMode.Off }), false);
+});
+
+test('fresh ongoing ignition at the deadline still records a hard lockout', async t => {
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  const controller = Object.create(FireplaceController.prototype);
+  Object.assign(controller, { log: logger(), sendCommand: () => {},
+    delay: async ms => { now += ms; },
+    waitForNextStatus: async () => ({ igniting: true, guardFlameOn: false }) });
+  assert.equal(await controller.waitForIgnitionOutcome(1, 4), 'hard-fail');
+});
