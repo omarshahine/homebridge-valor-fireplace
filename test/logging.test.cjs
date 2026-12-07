@@ -7,6 +7,85 @@ const { FireplaceController } = require('../dist/controllers/fireplaceController
 const { FireplacePlatformAccessory } = require('../dist/platformAccessory');
 const { OperationMode } = require('../dist/models/operationMode');
 
+test('Off cancels a locked On retry before controls are unlocked', async t => {
+  const { RequestController } = require('../dist/controllers/requestController');
+  const timers = new Map();
+  t.mock.method(global, 'setTimeout', callback => {
+    const token = {};
+    timers.set(token, callback);
+    return token;
+  });
+  t.mock.method(global, 'clearInterval', token => timers.delete(token));
+  const delivered = [];
+  const controller = new RequestController(logger(), {
+    abortIgnition: () => {},
+    request: async request => { delivered.push(request.mode); return true; },
+  }, true);
+  controller.setMode(OperationMode.Temperature);
+  await controller.sendRequest(controller.currentRequest());
+  controller.setMode(OperationMode.Off);
+  controller.unlock();
+  const callbacks = [...timers.values()];
+  timers.clear();
+  for (const callback of callbacks) await callback();
+  assert.deepEqual(delivered, [OperationMode.Off], 'a superseded locked On must never ignite');
+});
+
+test('Off during an outstanding ignition status poll takes precedence over flame success', async () => {
+  const controller = Object.create(FireplaceController.prototype);
+  Object.assign(controller, { log: logger(), delay: async () => {}, sendCommand: () => {},
+    waitForNextStatus: async () => {
+      controller.ignitionAbortRequested = true;
+      return { guardFlameOn: true, igniting: false };
+    } });
+  assert.equal(await controller.waitForIgnitionOutcome(1, 4), 'aborted');
+});
+
+test('Off at ignition completion prevents thermostat activation and confirms shutdown', async () => {
+  const { IgnitionTracker } = require('../dist/controllers/ignitionTracker');
+  const controller = Object.create(FireplaceController.prototype);
+  let shutdowns = 0;
+  let temperatures = 0;
+  Object.assign(controller, { log: logger(), ignitionTracker: new IgnitionTracker(logger()),
+    lastStatus: { mode: OperationMode.Off }, sendCommand: () => {}, emit: () => {},
+    setTemperature: async () => { temperatures++; },
+    guardFlameOff: async () => { shutdowns++; return true; },
+    waitForIgnitionOutcome: async () => {
+      controller.abortIgnition();
+      return 'success';
+    } });
+  await controller.setMode({ mode: OperationMode.Temperature });
+  assert.equal(temperatures, 0);
+  assert.equal(shutdowns, 1);
+  assert.equal(controller.ignitionTracker.getHistory()[0].outcome, 'aborted');
+});
+
+test('Off between ignition attempts still confirms burner shutdown', async () => {
+  const { IgnitionTracker } = require('../dist/controllers/ignitionTracker');
+  const controller = Object.create(FireplaceController.prototype);
+  let shutdowns = 0;
+  Object.assign(controller, { log: logger(), warn: () => {}, ignitionTracker: new IgnitionTracker(logger()),
+    sendCommand: () => {}, waitForIgnitionOutcome: async () => 'soft-fail',
+    guardFlameOff: async () => { shutdowns++; return true; },
+    delayWithAbort: async () => { controller.abortIgnition(); return true; } });
+  assert.equal(await controller.igniteFireplace(), false);
+  assert.equal(shutdowns, 1);
+  assert.equal(controller.igniteSequenceActive, false);
+});
+
+test('an ignition send exception records unknown and prevents a duplicate ignition', async () => {
+  const { IgnitionTracker } = require('../dist/controllers/ignitionTracker');
+  const controller = Object.create(FireplaceController.prototype);
+  let sends = 0;
+  Object.assign(controller, { log: logger(), ignitionTracker: new IgnitionTracker(logger()),
+    sendCommand: () => { sends++; throw new Error('synthetic transport failure'); } });
+  assert.equal(await controller.igniteFireplace(), false);
+  assert.equal(controller.ignitionTracker.getHistory()[0].outcome, 'unknown');
+  assert.equal(controller.isLockoutActive(), false);
+  assert.equal(await controller.igniteFireplace(), false);
+  assert.equal(sends, 1);
+});
+
 function logger() {
   const messages = { warn: [], error: [], info: [], debug: [] };
   return Object.assign(Object.fromEntries(Object.keys(messages).map(level =>
