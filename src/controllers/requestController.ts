@@ -116,7 +116,8 @@ export class RequestController implements IRequestController{
     this.clearScheduledTask();
     if (!this.isAllowed()) {
       if (!retry) {
-        setTimeout(() => this.sendRequest(request, true), RequestController.DEBOUNCE_MS);
+        // Own this timer too, so a newer Off cancels the locked On retry.
+        this.sendTask = setTimeout(() => this.sendRequest(request, true), RequestController.DEBOUNCE_MS);
         return;
       }
 

@@ -365,8 +365,20 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
         this.log.info(`[ignite] Attempt ${attempt} of ${max}: sending Ignite command`);
         const record = this.ignitionTracker.recordAttemptStart(attempt, max, 'auto-retry');
         const startedAt = Date.now();
-        this.sendCommand('314103');
-        const outcome = await this.waitForIgnitionOutcome(attempt, max);
+        let outcome: Awaited<ReturnType<FireplaceController['waitForIgnitionOutcome']>>;
+        try {
+          this.sendCommand('314103');
+          outcome = await this.waitForIgnitionOutcome(attempt, max);
+        } catch (err) {
+          // A transport exception cannot prove the receiver did not accept
+          // Ignite. Persist uncertainty instead of letting the outer queue
+          // start another sequence against a potentially lighting burner.
+          this.log.warn(`[ignite] Attempt interrupted: ${(err as Error).message}`);
+          outcome = 'unknown';
+        }
+        if (this.ignitionAbortRequested) {
+          outcome = 'aborted';
+        }
         const elapsedMs = Date.now() - startedAt;
         const bits = this.lastStatus?.statusBitsHex ?? '????';
         if (outcome === 'aborted') {
@@ -375,7 +387,6 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
             `[ignite] Attempt ${attempt} of ${max}: aborted by user request after ` +
             `${Math.round(elapsedMs / 1000)}s — ensuring burner is off.`,
           );
-          await this.ensureOffAfterAbort();
           return false;
         }
         if (outcome === 'success') {
@@ -425,7 +436,15 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
       this.emit('lockout', true);
       return false;
     } finally {
-      this.igniteSequenceActive = false;
+      try {
+        // Every abort exit, including a retry wait, must confirm shutdown.
+        // Keep sequence ownership until that safety cleanup finishes.
+        if (this.ignitionAbortRequested) {
+          await this.ensureOffAfterAbort();
+        }
+      } finally {
+        this.igniteSequenceActive = false;
+      }
     }
   }
 
@@ -481,6 +500,9 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
         this.log.debug('[ignite] Status request during ignite wait failed (will retry)');
       }
       const s = await responsePromise;
+      if (this.ignitionAbortRequested) {
+        return 'aborted';
+      }
       lastPollConfirmedIgniting = !!s?.igniting;
       if (!s) {
         continue;
