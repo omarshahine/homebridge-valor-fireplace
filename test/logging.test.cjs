@@ -41,6 +41,17 @@ test('Off during an outstanding ignition status poll takes precedence over flame
   assert.equal(await controller.waitForIgnitionOutcome(1, 4), 'aborted');
 });
 
+test('Off before an ignition poll preserves uncertainty even after earlier progress', async () => {
+  for (const abortBeforeDelay of [true, false]) {
+    const controller = Object.create(FireplaceController.prototype);
+    Object.assign(controller, { log: logger(), ignitionAbortRequested: abortBeforeDelay,
+      lastStatus: { igniting: true },
+      delay: async () => { controller.ignitionAbortRequested = true; },
+      sendCommand: () => assert.fail('aborted polling must not send a command') });
+    assert.equal(await controller.waitForIgnitionOutcome(1, 4), 'unknown');
+  }
+});
+
 test('Off at ignition completion prevents thermostat activation and confirms shutdown', async () => {
   const { IgnitionTracker } = require('../dist/controllers/ignitionTracker');
   const controller = Object.create(FireplaceController.prototype);
@@ -170,6 +181,48 @@ test('Off during a real ignition poll timeout blocks On until fresh status', asy
   };
   assert.equal(await controller.igniteFireplace(), true);
   assert.equal(ignites, 2);
+});
+
+test('a timed-out aborting poll preserves uncertainty across restart after earlier ignition progress', async t => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const storage = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'valor-abort-'));
+  t.after(() => fs.rmSync(storage, { recursive: true, force: true }));
+  t.mock.method(FireplaceController.prototype, 'startStatusSubscription', () => {});
+  let timeout;
+  t.mock.method(global, 'setTimeout', callback => { timeout = callback; return {}; });
+  t.mock.method(global, 'clearTimeout', () => {});
+  const makeController = () => new FireplaceController(logger(), { context: { device: { ip: '192.0.2.10' } } },
+    { api: { user: { storagePath: () => storage } } });
+  const controller = makeController();
+  let polls = 0;
+  controller.delay = async () => {};
+  controller.guardFlameOff = async () => false;
+  controller.sendCommand = command => {
+    if (command !== '303303') return;
+    polls++;
+    if (polls === 1) {
+      controller.processStatusResponse('0'.repeat(16) + '0010' + '0'.repeat(86));
+    } else {
+      controller.abortIgnition();
+      timeout();
+    }
+  };
+  assert.equal(await controller.igniteFireplace(), false);
+  assert.equal(polls, 2);
+  assert.equal(controller.ignitionTracker.getHistory().at(-1).outcome, 'unknown');
+  const restarted = makeController();
+  let ignites = 0;
+  restarted.delay = async () => {};
+  restarted.sendCommand = command => {
+    if (command === '314103') ignites++;
+    if (command === '303303') restarted.processStatusResponse('0'.repeat(16) + '0080' + '0'.repeat(86));
+  };
+  assert.equal(await restarted.setMode({ mode: OperationMode.Temperature }), false);
+  assert.equal(ignites, 0, 'restart must not allow Ignite before fresh receiver status');
+  restarted.processStatusResponse('0'.repeat(106));
+  assert.equal(await restarted.igniteFireplace(), true);
+  assert.equal(ignites, 1);
 });
 
 function logger() {

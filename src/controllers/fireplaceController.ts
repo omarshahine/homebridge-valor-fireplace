@@ -365,7 +365,6 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
         this.log.info(`[ignite] Attempt ${attempt} of ${max}: sending Ignite command`);
         const record = this.ignitionTracker.recordAttemptStart(attempt, max, 'auto-retry');
         const startedAt = Date.now();
-        const statusBeforeIgnite = this.lastStatus;
         let outcome: Awaited<ReturnType<FireplaceController['waitForIgnitionOutcome']>>;
         try {
           this.sendCommand('314103');
@@ -378,10 +377,8 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
           outcome = 'unknown';
         }
         // Preserve receiver uncertainty even when Off takes precedence over
-        // the attempt outcome. The poll can return aborted without a packet;
-        // processStatusResponse replaces lastStatus only on a fresh response.
-        // Only a fresh status packet can clear the resulting uncertainty.
-        if (outcome === 'unknown' || (outcome === 'aborted' && this.lastStatus === statusBeforeIgnite)) {
+        // the attempt outcome. Only a fresh status packet can clear it.
+        if (outcome === 'unknown') {
           this.ignitionOutcomeUnknown = true;
           this.ignitionTracker.recordUnknown(Date.now() - startedAt, this.lastStatus?.statusBitsHex ?? '????');
         }
@@ -493,11 +490,11 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
       // Bail mid-attempt the instant the user asks to stop — don't run the
       // full ignition window before honoring an Off.
       if (this.ignitionAbortRequested) {
-        return 'aborted';
+        return 'unknown';
       }
       await this.delay(FireplaceController.IGNITE_POLL_INTERVAL_MS);
       if (this.ignitionAbortRequested) {
-        return 'aborted';
+        return 'unknown';
       }
       // Subscribe to the next status event before sending the poll, so we
       // can't race the response. Replaces a fixed 500ms wait that risked
@@ -510,7 +507,9 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
       }
       const s = await responsePromise;
       if (this.ignitionAbortRequested) {
-        return 'aborted';
+        // Off takes precedence, but an earlier progress packet cannot
+        // confirm the outcome of this poll. Persist uncertainty on timeout.
+        return s ? 'aborted' : 'unknown';
       }
       lastPollConfirmedIgniting = !!s?.igniting;
       if (!s) {
