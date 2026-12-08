@@ -376,13 +376,21 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
           this.log.warn(`[ignite] Attempt interrupted: ${(err as Error).message}`);
           outcome = 'unknown';
         }
+        // Preserve receiver uncertainty even when Off takes precedence over
+        // the attempt outcome. Only a fresh status packet can clear it.
+        if (outcome === 'unknown') {
+          this.ignitionOutcomeUnknown = true;
+          this.ignitionTracker.recordUnknown(Date.now() - startedAt, this.lastStatus?.statusBitsHex ?? '????');
+        }
         if (this.ignitionAbortRequested) {
           outcome = 'aborted';
         }
         const elapsedMs = Date.now() - startedAt;
         const bits = this.lastStatus?.statusBitsHex ?? '????';
         if (outcome === 'aborted') {
-          this.ignitionTracker.recordAborted(elapsedMs, bits);
+          if (!this.ignitionOutcomeUnknown) {
+            this.ignitionTracker.recordAborted(elapsedMs, bits);
+          }
           this.log.info(
             `[ignite] Attempt ${attempt} of ${max}: aborted by user request after ` +
             `${Math.round(elapsedMs / 1000)}s — ensuring burner is off.`,
@@ -399,8 +407,6 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
           return true;
         }
         if (outcome === 'unknown') {
-          this.ignitionOutcomeUnknown = true;
-          this.ignitionTracker.recordUnknown(elapsedMs, bits);
           this.log.warn('[ignite] No fresh receiver confirmation; stopping retries until fresh status arrives');
           return false;
         }
@@ -832,8 +838,9 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
         // igniteFireplace() already ran its own MAX_ATTEMPTS retry sequence
         // and (on hard-fail) flipped the lockout circuit breaker. Returning
         // true here keeps requestController from queueing a second-layer
-        // 90s retry storm on top of that.
-        return true;
+        // 90s retry storm on top of that. An unknown outcome instead keeps
+        // On pending; subsequent queue retries wait for fresh status.
+        return !this.ignitionOutcomeUnknown;
       }
       // Ignition succeeded. The receiver lands in Manual by default —
       // fall through so we still apply the user's requested mode (e.g.

@@ -86,6 +86,58 @@ test('an ignition send exception records unknown and prevents a duplicate igniti
   assert.equal(sends, 1);
 });
 
+test('aborting an unknown ignition preserves uncertainty after unconfirmed shutdown', async () => {
+  const { IgnitionTracker } = require('../dist/controllers/ignitionTracker');
+  for (const shutdownThrows of [false, true]) {
+    const controller = Object.create(FireplaceController.prototype);
+    let sends = 0;
+    Object.assign(controller, { log: logger(), ignitionTracker: new IgnitionTracker(logger()),
+      lastStatus: { mode: OperationMode.Off }, emit: () => {}, enforceNoManualMode: () => {},
+      sendCommand: () => { sends++; },
+      waitForIgnitionOutcome: async () => { controller.abortIgnition(); return 'unknown'; },
+      guardFlameOff: async () => {
+        if (shutdownThrows) throw new Error('synthetic shutdown failure');
+        return false;
+      } });
+    assert.equal(await controller.igniteFireplace(), false);
+    assert.equal(controller.ignitionTracker.getHistory()[0].outcome, 'unknown');
+    assert.equal(await controller.setMode({ mode: OperationMode.Temperature }), false);
+    assert.equal(sends, 1, 'stale Off status must not allow another Ignite');
+    controller.processStatusResponse('0'.repeat(106));
+    controller.waitForIgnitionOutcome = async () => 'success';
+    assert.equal(await controller.igniteFireplace(), true);
+    assert.equal(sends, 2);
+  }
+});
+
+test('an Ignite send failure keeps the original On queued until fresh status', async () => {
+  const { IgnitionTracker } = require('../dist/controllers/ignitionTracker');
+  const { RequestController } = require('../dist/controllers/requestController');
+  const controller = Object.create(FireplaceController.prototype);
+  let sends = 0;
+  Object.assign(controller, { log: logger(), ignitionTracker: new IgnitionTracker(logger()),
+    lastStatus: { mode: OperationMode.Off }, emit: () => {}, enforceNoManualMode: () => {},
+    stopStatusSubscription: () => {}, startStatusSubscription: () => {}, delay: async () => {},
+    setTemperature: async () => {},
+    sendCommand: () => { sends++; throw new Error('synthetic transport failure'); } });
+  const queue = new RequestController(logger(), controller);
+  try {
+    queue.setMode(OperationMode.Temperature);
+    await queue.sendRequest(queue.currentRequest());
+    assert.equal(queue.currentRequest()?.mode, OperationMode.Temperature);
+    await queue.sendRequest(queue.currentRequest());
+    assert.equal(sends, 1, 'queued On must wait for fresh status before another Ignite');
+    controller.processStatusResponse('0'.repeat(106));
+    controller.sendCommand = () => { sends++; };
+    controller.waitForIgnitionOutcome = async () => 'success';
+    await queue.sendRequest(queue.currentRequest());
+    assert.equal(sends, 2);
+    assert.equal(queue.currentRequest(), undefined);
+  } finally {
+    queue.clearScheduledTask();
+  }
+});
+
 function logger() {
   const messages = { warn: [], error: [], info: [], debug: [] };
   return Object.assign(Object.fromEntries(Object.keys(messages).map(level =>
