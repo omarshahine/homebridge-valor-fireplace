@@ -41,6 +41,17 @@ test('Off during an outstanding ignition status poll takes precedence over flame
   assert.equal(await controller.waitForIgnitionOutcome(1, 4), 'aborted');
 });
 
+test('Off before an ignition poll preserves uncertainty even after earlier progress', async () => {
+  for (const abortBeforeDelay of [true, false]) {
+    const controller = Object.create(FireplaceController.prototype);
+    Object.assign(controller, { log: logger(), ignitionAbortRequested: abortBeforeDelay,
+      lastStatus: { igniting: true },
+      delay: async () => { controller.ignitionAbortRequested = true; },
+      sendCommand: () => assert.fail('aborted polling must not send a command') });
+    assert.equal(await controller.waitForIgnitionOutcome(1, 4), 'unknown');
+  }
+});
+
 test('Off at ignition completion prevents thermostat activation and confirms shutdown', async () => {
   const { IgnitionTracker } = require('../dist/controllers/ignitionTracker');
   const controller = Object.create(FireplaceController.prototype);
@@ -86,11 +97,175 @@ test('an ignition send exception records unknown and prevents a duplicate igniti
   assert.equal(sends, 1);
 });
 
+test('aborting an unknown ignition preserves uncertainty after unconfirmed shutdown', async () => {
+  const { IgnitionTracker } = require('../dist/controllers/ignitionTracker');
+  for (const shutdownThrows of [false, true]) {
+    const controller = Object.create(FireplaceController.prototype);
+    let sends = 0;
+    Object.assign(controller, { log: logger(), ignitionTracker: new IgnitionTracker(logger()),
+      lastStatus: { mode: OperationMode.Off }, emit: () => {}, enforceNoManualMode: () => {},
+      sendCommand: () => { sends++; },
+      waitForIgnitionOutcome: async () => { controller.abortIgnition(); return 'unknown'; },
+      guardFlameOff: async () => {
+        if (shutdownThrows) throw new Error('synthetic shutdown failure');
+        return false;
+      } });
+    assert.equal(await controller.igniteFireplace(), false);
+    assert.equal(controller.ignitionTracker.getHistory()[0].outcome, 'unknown');
+    assert.equal(await controller.setMode({ mode: OperationMode.Temperature }), false);
+    assert.equal(sends, 1, 'stale Off status must not allow another Ignite');
+    controller.processStatusResponse('0'.repeat(106));
+    controller.waitForIgnitionOutcome = async () => 'success';
+    assert.equal(await controller.igniteFireplace(), true);
+    assert.equal(sends, 2);
+  }
+});
+
+test('an Ignite send failure keeps the original On queued until fresh status', async () => {
+  const { IgnitionTracker } = require('../dist/controllers/ignitionTracker');
+  const { RequestController } = require('../dist/controllers/requestController');
+  const controller = Object.create(FireplaceController.prototype);
+  let sends = 0;
+  Object.assign(controller, { log: logger(), ignitionTracker: new IgnitionTracker(logger()),
+    lastStatus: { mode: OperationMode.Off }, emit: () => {}, enforceNoManualMode: () => {},
+    stopStatusSubscription: () => {}, startStatusSubscription: () => {}, delay: async () => {},
+    setTemperature: async () => {},
+    sendCommand: () => { sends++; throw new Error('synthetic transport failure'); } });
+  const queue = new RequestController(logger(), controller);
+  try {
+    queue.setMode(OperationMode.Temperature);
+    await queue.sendRequest(queue.currentRequest());
+    assert.equal(queue.currentRequest()?.mode, OperationMode.Temperature);
+    await queue.sendRequest(queue.currentRequest());
+    assert.equal(sends, 1, 'queued On must wait for fresh status before another Ignite');
+    controller.processStatusResponse('0'.repeat(106));
+    controller.sendCommand = () => { sends++; };
+    controller.waitForIgnitionOutcome = async () => 'success';
+    await queue.sendRequest(queue.currentRequest());
+    assert.equal(sends, 2);
+    assert.equal(queue.currentRequest(), undefined);
+  } finally {
+    queue.clearScheduledTask();
+  }
+});
+
+test('Off during a real ignition poll timeout blocks On until fresh status', async t => {
+  const { IgnitionTracker } = require('../dist/controllers/ignitionTracker');
+  const controller = new EventEmitter();
+  Object.setPrototypeOf(controller, FireplaceController.prototype);
+  let timeout;
+  let ignites = 0;
+  t.mock.method(global, 'setTimeout', callback => { timeout = callback; return {}; });
+  t.mock.method(global, 'clearTimeout', () => {});
+  Object.assign(controller, { log: logger(), ignitionTracker: new IgnitionTracker(logger()),
+    lastStatus: { mode: OperationMode.Off }, enforceNoManualMode: () => {},
+    delay: async () => {}, guardFlameOff: async () => false,
+    sendCommand: command => {
+      if (command === '314103') ignites++;
+      if (command === '303303') {
+        controller.abortIgnition();
+        timeout();
+      }
+    } });
+  assert.equal(await controller.igniteFireplace(), false);
+  assert.equal(controller.ignitionTracker.getHistory()[0].outcome, 'unknown');
+  assert.equal(await controller.setMode({ mode: OperationMode.Temperature }), false);
+  assert.equal(ignites, 1, 'cached pre-ignition Off must not permit another Ignite');
+  controller.processStatusResponse('0'.repeat(106));
+  controller.sendCommand = command => {
+    if (command === '314103') ignites++;
+    if (command === '303303') {
+      const packet = '0'.repeat(16) + '0080' + '0'.repeat(86);
+      controller.processStatusResponse(packet);
+    }
+  };
+  assert.equal(await controller.igniteFireplace(), true);
+  assert.equal(ignites, 2);
+});
+
+test('a timed-out aborting poll preserves uncertainty across restart after earlier ignition progress', async t => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const storage = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'valor-abort-'));
+  t.after(() => fs.rmSync(storage, { recursive: true, force: true }));
+  t.mock.method(FireplaceController.prototype, 'startStatusSubscription', () => {});
+  let timeout;
+  t.mock.method(global, 'setTimeout', callback => { timeout = callback; return {}; });
+  t.mock.method(global, 'clearTimeout', () => {});
+  const makeController = () => new FireplaceController(logger(), { context: { device: { ip: '192.0.2.10' } } },
+    { api: { user: { storagePath: () => storage } } });
+  const controller = makeController();
+  let polls = 0;
+  controller.delay = async () => {};
+  controller.guardFlameOff = async () => false;
+  controller.sendCommand = command => {
+    if (command !== '303303') return;
+    polls++;
+    if (polls === 1) {
+      controller.processStatusResponse('0'.repeat(16) + '0010' + '0'.repeat(86));
+    } else {
+      controller.abortIgnition();
+      timeout();
+    }
+  };
+  assert.equal(await controller.igniteFireplace(), false);
+  assert.equal(polls, 2);
+  assert.equal(controller.ignitionTracker.getHistory().at(-1).outcome, 'unknown');
+  const restarted = makeController();
+  let ignites = 0;
+  restarted.delay = async () => {};
+  restarted.sendCommand = command => {
+    if (command === '314103') ignites++;
+    if (command === '303303') restarted.processStatusResponse('0'.repeat(16) + '0080' + '0'.repeat(86));
+  };
+  assert.equal(await restarted.setMode({ mode: OperationMode.Temperature }), false);
+  assert.equal(ignites, 0, 'restart must not allow Ignite before fresh receiver status');
+  restarted.processStatusResponse('0'.repeat(106));
+  assert.equal(await restarted.igniteFireplace(), true);
+  assert.equal(ignites, 1);
+});
+
 function logger() {
   const messages = { warn: [], error: [], info: [], debug: [] };
   return Object.assign(Object.fromEntries(Object.keys(messages).map(level =>
     [level, message => messages[level].push(message)])), { messages });
 }
+
+test('unresolved ignition defers temperature-only and auxiliary requests but permits explicit Off', async () => {
+  const controller = Object.create(FireplaceController.prototype);
+  let commands = 0;
+  let shutdowns = 0;
+  Object.assign(controller, { log: logger(), ignitionOutcomeUnknown: true,
+    lastStatus: { mode: OperationMode.Off, igniting: true },
+    ignitionTracker: { hasRecentHardLockout: () => false },
+    stopStatusSubscription: () => {}, startStatusSubscription: () => {}, delay: async () => {},
+    sendCommand: () => { commands++; }, guardFlameOff: async () => { shutdowns++; return false; },
+    enforceNoManualMode: () => {} });
+  assert.equal(await controller.request({ temperature: 20 }), false);
+  assert.equal(await controller.request({ auxOn: true }), false);
+  assert.equal(commands, 0, 'unresolved ignition must not send a mode handshake or auxiliary command');
+  assert.equal(await controller.request({ mode: OperationMode.Off }), false);
+  assert.equal(shutdowns, 1, 'explicit Off must remain available');
+  controller.processStatusResponse('0'.repeat(106));
+  assert.equal(await controller.request({ temperature: 20 }), true);
+  assert.ok(commands > 0, 'fresh terminal status permits the deferred setpoint');
+});
+
+test('a failed pre-Ignite history write propagates and prevents Ignite', async t => {
+  const fs = require('node:fs');
+  t.mock.method(FireplaceController.prototype, 'startStatusSubscription', () => {});
+  t.mock.method(fs, 'existsSync', () => false);
+  t.mock.method(fs, 'writeFileSync', () => { throw new Error('synthetic write failure'); });
+  const controller = new FireplaceController(logger(), { context: { device: { ip: '192.0.2.10' } } },
+    { api: { user: { storagePath: () => require('node:os').tmpdir() } } });
+  let sends = 0;
+  controller.sendCommand = () => { sends++; };
+  controller.waitForIgnitionOutcome = async () => 'success';
+  await assert.rejects(controller.igniteFireplace(), /synthetic write failure/);
+  assert.equal(sends, 0, 'no Ignite is allowed without a saved restart guard');
+  assert.equal(controller.igniteSequenceActive, false);
+  assert.equal(controller.ignitionOutcomeUnknown, true);
+});
 
 test('warning limiter uses a fixed cooldown and keeps distinct warnings', () => {
   let now = 0;
@@ -467,14 +642,77 @@ test('Off request propagates an unconfirmed shutdown even when mode already read
   assert.equal(await controller.setMode({ mode: OperationMode.Off }), false);
 });
 
-test('fresh ongoing ignition at the deadline still records a hard lockout', async t => {
+test('fresh ongoing ignition at the deadline remains unknown', async t => {
   let now = 0;
   t.mock.method(Date, 'now', () => now);
   const controller = Object.create(FireplaceController.prototype);
   Object.assign(controller, { log: logger(), sendCommand: () => {},
     delay: async ms => { now += ms; },
     waitForNextStatus: async () => ({ igniting: true, guardFlameOn: false }) });
-  assert.equal(await controller.waitForIgnitionOutcome(1, 4), 'hard-fail');
+  assert.equal(await controller.waitForIgnitionOutcome(1, 4), 'unknown');
+});
+
+test('only terminal poll outcomes resolve persisted ignition uncertainty across restart', async t => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const storage = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'valor-outcomes-'));
+  t.after(() => fs.rmSync(storage, { recursive: true, force: true }));
+  t.mock.method(FireplaceController.prototype, 'startStatusSubscription', () => {});
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  const scenarios = [
+    { name: 'timeout', bits: undefined, abort: false, outcome: 'unknown' },
+    { name: 'still igniting', bits: '0010', abort: false, outcome: 'unknown' },
+    { name: 'Off mid-poll without packet', bits: undefined, abort: true, outcome: 'unknown' },
+    { name: 'Off mid-poll with ignition progress', bits: '0010', abort: true, outcome: 'unknown' },
+    { name: 'shutdown transition', bits: '0100', abort: false, outcome: 'unknown' },
+    { name: 'flame with ignition transition', bits: '0090', abort: false, outcome: 'unknown' },
+    { name: 'flame with shutdown transition', bits: '0180', abort: true, outcome: 'unknown' },
+    { name: 'terminal on', bits: '0080', abort: false, outcome: 'success' },
+    { name: 'terminal off', bits: '0000', abort: true, outcome: 'aborted' },
+    { name: 'terminal off without abort', bits: '0000', abort: false, outcome: 'soft-fail' },
+  ];
+  for (const [index, scenario] of scenarios.entries()) {
+    const makeController = () => new FireplaceController(logger(),
+      { context: { device: { ip: `192.0.2.${index + 1}` } } }, { api: { user: { storagePath: () => storage } } });
+    const controller = makeController();
+    controller.delay = async ms => { now += ms; };
+    controller.guardFlameOff = async () => false;
+    controller.delayWithAbort = async () => { controller.abortIgnition(); return true; };
+    controller.sendCommand = command => {
+      if (command === '314103') {
+        assert.equal(makeController().ignitionOutcomeUnknown, true, 'uncertainty must persist before Ignite');
+      }
+    };
+    controller.waitForNextStatus = async () => {
+      now += 90000;
+      if (scenario.abort) controller.abortIgnition();
+      if (scenario.bits === undefined) return undefined;
+      controller.processStatusResponse('0'.repeat(16) + scenario.bits + '0'.repeat(86));
+      return controller.status();
+    };
+    await controller.igniteFireplace();
+    assert.equal(controller.ignitionTracker.getHistory().at(-1).outcome, scenario.outcome, scenario.name);
+    const restarted = makeController();
+    const unknown = scenario.outcome === 'unknown';
+    assert.equal(restarted.ignitionOutcomeUnknown, unknown, scenario.name);
+    let ignites = 0;
+    restarted.delay = async () => {};
+    restarted.setTemperature = async () => {};
+    restarted.sendCommand = command => {
+      if (command === '314103') ignites++;
+      if (command === '303303') restarted.processStatusResponse('0'.repeat(16) + '0080' + '0'.repeat(86));
+    };
+    await restarted.setMode({ mode: OperationMode.Temperature });
+    assert.equal(ignites, unknown ? 0 : 1, scenario.name);
+    if (unknown) {
+      restarted.processStatusResponse('0'.repeat(16) + '0010' + '0'.repeat(86));
+      assert.equal(restarted.ignitionOutcomeUnknown, true, 'progress cannot clear uncertainty');
+      restarted.processStatusResponse('0'.repeat(106));
+      assert.equal(await restarted.igniteFireplace(), true, scenario.name);
+      assert.equal(ignites, 1, scenario.name);
+    }
+  }
 });
 
 
