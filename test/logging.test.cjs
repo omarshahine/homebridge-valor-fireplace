@@ -138,6 +138,40 @@ test('an Ignite send failure keeps the original On queued until fresh status', a
   }
 });
 
+test('Off during a real ignition poll timeout blocks On until fresh status', async t => {
+  const { IgnitionTracker } = require('../dist/controllers/ignitionTracker');
+  const controller = new EventEmitter();
+  Object.setPrototypeOf(controller, FireplaceController.prototype);
+  let timeout;
+  let ignites = 0;
+  t.mock.method(global, 'setTimeout', callback => { timeout = callback; return {}; });
+  t.mock.method(global, 'clearTimeout', () => {});
+  Object.assign(controller, { log: logger(), ignitionTracker: new IgnitionTracker(logger()),
+    lastStatus: { mode: OperationMode.Off }, enforceNoManualMode: () => {},
+    delay: async () => {}, guardFlameOff: async () => false,
+    sendCommand: command => {
+      if (command === '314103') ignites++;
+      if (command === '303303') {
+        controller.abortIgnition();
+        timeout();
+      }
+    } });
+  assert.equal(await controller.igniteFireplace(), false);
+  assert.equal(controller.ignitionTracker.getHistory()[0].outcome, 'unknown');
+  assert.equal(await controller.setMode({ mode: OperationMode.Temperature }), false);
+  assert.equal(ignites, 1, 'cached pre-ignition Off must not permit another Ignite');
+  controller.processStatusResponse('0'.repeat(106));
+  controller.sendCommand = command => {
+    if (command === '314103') ignites++;
+    if (command === '303303') {
+      const packet = '0'.repeat(16) + '0080' + '0'.repeat(86);
+      controller.processStatusResponse(packet);
+    }
+  };
+  assert.equal(await controller.igniteFireplace(), true);
+  assert.equal(ignites, 2);
+});
+
 function logger() {
   const messages = { warn: [], error: [], info: [], debug: [] };
   return Object.assign(Object.fromEntries(Object.keys(messages).map(level =>

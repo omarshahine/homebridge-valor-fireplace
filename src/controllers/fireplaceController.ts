@@ -365,6 +365,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
         this.log.info(`[ignite] Attempt ${attempt} of ${max}: sending Ignite command`);
         const record = this.ignitionTracker.recordAttemptStart(attempt, max, 'auto-retry');
         const startedAt = Date.now();
+        const statusBeforeIgnite = this.lastStatus;
         let outcome: Awaited<ReturnType<FireplaceController['waitForIgnitionOutcome']>>;
         try {
           this.sendCommand('314103');
@@ -377,8 +378,10 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
           outcome = 'unknown';
         }
         // Preserve receiver uncertainty even when Off takes precedence over
-        // the attempt outcome. Only a fresh status packet can clear it.
-        if (outcome === 'unknown') {
+        // the attempt outcome. The poll can return aborted without a packet;
+        // processStatusResponse replaces lastStatus only on a fresh response.
+        // Only a fresh status packet can clear the resulting uncertainty.
+        if (outcome === 'unknown' || (outcome === 'aborted' && this.lastStatus === statusBeforeIgnite)) {
           this.ignitionOutcomeUnknown = true;
           this.ignitionTracker.recordUnknown(Date.now() - startedAt, this.lastStatus?.statusBitsHex ?? '????');
         }
