@@ -98,7 +98,7 @@ export class IgnitionTracker {
     if (this.history.length > IgnitionTracker.MAX_HISTORY) {
       this.history = this.history.slice(-IgnitionTracker.MAX_HISTORY);
     }
-    this.persist();
+    this.persist(true);
     return this.current;
   }
 
@@ -200,7 +200,7 @@ export class IgnitionTracker {
     }
   }
 
-  private persist() {
+  private persist(required = false) {
     if (!this.filePath) {
       return;
     }
@@ -209,6 +209,9 @@ export class IgnitionTracker {
       fs.writeFileSync(this.filePath, payload);
     } catch (err) {
       this.warn(`IgnitionTracker: failed to persist history (${(err as Error).message})`);
+      if (required) {
+        throw err;
+      }
     }
   }
 }

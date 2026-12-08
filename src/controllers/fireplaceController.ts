@@ -364,8 +364,8 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
           return false;
         }
         this.log.info(`[ignite] Attempt ${attempt} of ${max}: sending Ignite command`);
-        const record = this.ignitionTracker.recordAttemptStart(attempt, max, 'auto-retry');
         this.ignitionOutcomeUnknown = true;
+        const record = this.ignitionTracker.recordAttemptStart(attempt, max, 'auto-retry');
         const startedAt = Date.now();
         let outcome: Awaited<ReturnType<FireplaceController['waitForIgnitionOutcome']>>;
         try {
@@ -821,7 +821,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     }
     // Transitional hardware state is a temporary refusal, not an exhausted
     // local ignition sequence. Keep the request queued until it settles.
-    if (this.shouldDeferOn(mode)) {
+    if (this.shouldDeferRequest(mode)) {
       this.log.debug('Receiver state is unknown or transitioning; defer requested On until settled status');
       return false;
     }
@@ -926,15 +926,15 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     return succeeds;
   }
 
-  private shouldDeferOn(mode: OperationMode): boolean {
-    return OperationModeUtils.needsIgnite(mode)
+  private shouldDeferRequest(mode?: OperationMode): boolean {
+    return mode !== OperationMode.Off
       && !!(this.ignitionOutcomeUnknown || this.lastStatus?.igniting || this.lastStatus?.shuttingDown || this.pendingShutdown);
   }
 
   private async applyRequest(request: IRequest, currentMode: OperationMode): Promise<boolean> {
-    // A matching cached mode cannot satisfy On while a shutdown is still
-    // pending. Defer before the same-mode shortcut or any merged commands.
-    if (request.mode !== undefined && this.shouldDeferOn(request.mode)) {
+    // Only explicit Off may act while the receiver state is unresolved.
+    // Defer standalone setpoints and auxiliary commands as well as On.
+    if (this.shouldDeferRequest(request.mode)) {
       return false;
     }
     let succeeds = true;

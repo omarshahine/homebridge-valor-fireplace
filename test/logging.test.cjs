@@ -231,6 +231,42 @@ function logger() {
     [level, message => messages[level].push(message)])), { messages });
 }
 
+test('unresolved ignition defers temperature-only and auxiliary requests but permits explicit Off', async () => {
+  const controller = Object.create(FireplaceController.prototype);
+  let commands = 0;
+  let shutdowns = 0;
+  Object.assign(controller, { log: logger(), ignitionOutcomeUnknown: true,
+    lastStatus: { mode: OperationMode.Off, igniting: true },
+    ignitionTracker: { hasRecentHardLockout: () => false },
+    stopStatusSubscription: () => {}, startStatusSubscription: () => {}, delay: async () => {},
+    sendCommand: () => { commands++; }, guardFlameOff: async () => { shutdowns++; return false; },
+    enforceNoManualMode: () => {} });
+  assert.equal(await controller.request({ temperature: 20 }), false);
+  assert.equal(await controller.request({ auxOn: true }), false);
+  assert.equal(commands, 0, 'unresolved ignition must not send a mode handshake or auxiliary command');
+  assert.equal(await controller.request({ mode: OperationMode.Off }), false);
+  assert.equal(shutdowns, 1, 'explicit Off must remain available');
+  controller.processStatusResponse('0'.repeat(106));
+  assert.equal(await controller.request({ temperature: 20 }), true);
+  assert.ok(commands > 0, 'fresh terminal status permits the deferred setpoint');
+});
+
+test('a failed pre-Ignite history write propagates and prevents Ignite', async t => {
+  const fs = require('node:fs');
+  t.mock.method(FireplaceController.prototype, 'startStatusSubscription', () => {});
+  t.mock.method(fs, 'existsSync', () => false);
+  t.mock.method(fs, 'writeFileSync', () => { throw new Error('synthetic write failure'); });
+  const controller = new FireplaceController(logger(), { context: { device: { ip: '192.0.2.10' } } },
+    { api: { user: { storagePath: () => require('node:os').tmpdir() } } });
+  let sends = 0;
+  controller.sendCommand = () => { sends++; };
+  controller.waitForIgnitionOutcome = async () => 'success';
+  await assert.rejects(controller.igniteFireplace(), /synthetic write failure/);
+  assert.equal(sends, 0, 'no Ignite is allowed without a saved restart guard');
+  assert.equal(controller.igniteSequenceActive, false);
+  assert.equal(controller.ignitionOutcomeUnknown, true);
+});
+
 test('warning limiter uses a fixed cooldown and keeps distinct warnings', () => {
   let now = 0;
   const log = logger();
