@@ -80,9 +80,9 @@ export class IgnitionTracker {
   }
 
   /**
-   * Caller is about to send the Ignite command for the n-th attempt in
-   * a retry sequence. Returns the attempt record so callers can reference
-   * its id in log lines.
+   * Persist uncertainty before the caller sends Ignite. A restart during
+   * an attempt must retain the guard until fresh terminal receiver status.
+   * Returns the attempt record so callers can reference its id in log lines.
    */
   recordAttemptStart(attemptInSequence: number, maxInSequence: number, reason: string): IgnitionAttempt {
     const id = (this.history[this.history.length - 1]?.id ?? 0) + 1;
@@ -91,9 +91,14 @@ export class IgnitionTracker {
       attemptInSequence,
       maxInSequence,
       startedAtIso: new Date().toISOString(),
-      outcome: 'pending',
+      outcome: 'unknown',
       reason,
     };
+    this.history.push(this.current);
+    if (this.history.length > IgnitionTracker.MAX_HISTORY) {
+      this.history = this.history.slice(-IgnitionTracker.MAX_HISTORY);
+    }
+    this.persist();
     return this.current;
   }
 
@@ -172,10 +177,6 @@ export class IgnitionTracker {
     this.current.finishedAtIso = new Date().toISOString();
     this.current.durationMs = durationMs;
     this.current.finalStatusBits = finalBits;
-    this.history.push(this.current);
-    if (this.history.length > IgnitionTracker.MAX_HISTORY) {
-      this.history = this.history.slice(-IgnitionTracker.MAX_HISTORY);
-    }
     this.current = null;
     this.persist();
   }

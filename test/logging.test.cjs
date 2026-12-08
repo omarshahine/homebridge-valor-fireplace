@@ -606,14 +606,77 @@ test('Off request propagates an unconfirmed shutdown even when mode already read
   assert.equal(await controller.setMode({ mode: OperationMode.Off }), false);
 });
 
-test('fresh ongoing ignition at the deadline still records a hard lockout', async t => {
+test('fresh ongoing ignition at the deadline remains unknown', async t => {
   let now = 0;
   t.mock.method(Date, 'now', () => now);
   const controller = Object.create(FireplaceController.prototype);
   Object.assign(controller, { log: logger(), sendCommand: () => {},
     delay: async ms => { now += ms; },
     waitForNextStatus: async () => ({ igniting: true, guardFlameOn: false }) });
-  assert.equal(await controller.waitForIgnitionOutcome(1, 4), 'hard-fail');
+  assert.equal(await controller.waitForIgnitionOutcome(1, 4), 'unknown');
+});
+
+test('only terminal poll outcomes resolve persisted ignition uncertainty across restart', async t => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const storage = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'valor-outcomes-'));
+  t.after(() => fs.rmSync(storage, { recursive: true, force: true }));
+  t.mock.method(FireplaceController.prototype, 'startStatusSubscription', () => {});
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  const scenarios = [
+    { name: 'timeout', bits: undefined, abort: false, outcome: 'unknown' },
+    { name: 'still igniting', bits: '0010', abort: false, outcome: 'unknown' },
+    { name: 'Off mid-poll without packet', bits: undefined, abort: true, outcome: 'unknown' },
+    { name: 'Off mid-poll with ignition progress', bits: '0010', abort: true, outcome: 'unknown' },
+    { name: 'shutdown transition', bits: '0100', abort: false, outcome: 'unknown' },
+    { name: 'flame with ignition transition', bits: '0090', abort: false, outcome: 'unknown' },
+    { name: 'flame with shutdown transition', bits: '0180', abort: true, outcome: 'unknown' },
+    { name: 'terminal on', bits: '0080', abort: false, outcome: 'success' },
+    { name: 'terminal off', bits: '0000', abort: true, outcome: 'aborted' },
+    { name: 'terminal off without abort', bits: '0000', abort: false, outcome: 'soft-fail' },
+  ];
+  for (const [index, scenario] of scenarios.entries()) {
+    const makeController = () => new FireplaceController(logger(),
+      { context: { device: { ip: `192.0.2.${index + 1}` } } }, { api: { user: { storagePath: () => storage } } });
+    const controller = makeController();
+    controller.delay = async ms => { now += ms; };
+    controller.guardFlameOff = async () => false;
+    controller.delayWithAbort = async () => { controller.abortIgnition(); return true; };
+    controller.sendCommand = command => {
+      if (command === '314103') {
+        assert.equal(makeController().ignitionOutcomeUnknown, true, 'uncertainty must persist before Ignite');
+      }
+    };
+    controller.waitForNextStatus = async () => {
+      now += 90000;
+      if (scenario.abort) controller.abortIgnition();
+      if (scenario.bits === undefined) return undefined;
+      controller.processStatusResponse('0'.repeat(16) + scenario.bits + '0'.repeat(86));
+      return controller.status();
+    };
+    await controller.igniteFireplace();
+    assert.equal(controller.ignitionTracker.getHistory().at(-1).outcome, scenario.outcome, scenario.name);
+    const restarted = makeController();
+    const unknown = scenario.outcome === 'unknown';
+    assert.equal(restarted.ignitionOutcomeUnknown, unknown, scenario.name);
+    let ignites = 0;
+    restarted.delay = async () => {};
+    restarted.setTemperature = async () => {};
+    restarted.sendCommand = command => {
+      if (command === '314103') ignites++;
+      if (command === '303303') restarted.processStatusResponse('0'.repeat(16) + '0080' + '0'.repeat(86));
+    };
+    await restarted.setMode({ mode: OperationMode.Temperature });
+    assert.equal(ignites, unknown ? 0 : 1, scenario.name);
+    if (unknown) {
+      restarted.processStatusResponse('0'.repeat(16) + '0010' + '0'.repeat(86));
+      assert.equal(restarted.ignitionOutcomeUnknown, true, 'progress cannot clear uncertainty');
+      restarted.processStatusResponse('0'.repeat(106));
+      assert.equal(await restarted.igniteFireplace(), true, scenario.name);
+      assert.equal(ignites, 1, scenario.name);
+    }
+  }
 });
 
 
