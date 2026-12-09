@@ -1123,8 +1123,8 @@ test('merged mode and aux requests recheck uncertainty immediately before aux', 
         else controller.ignitionOutcomeUnknown = true;
       };
       Object.assign(controller, {
-        setMode: async () => { if (!transitionDuringDelay) transition(); return false; },
-        guardFlameOff: async () => { if (!transitionDuringDelay) transition(); return false; },
+        setMode: async () => { if (!transitionDuringDelay) transition(); return transitionDuringDelay; },
+        guardFlameOff: async () => { if (!transitionDuringDelay) transition(); return transitionDuringDelay; },
         delay: async () => { if (++delays === 2 && transitionDuringDelay) transition(); },
         setAux: () => { auxCommands++; },
       });
@@ -1201,10 +1201,14 @@ test('malformed history entries cannot erase a known hard lockout after terminal
   let history;
   t.mock.method(fs, 'readFileSync', () => JSON.stringify({ history }));
   const lockout = { id: 2, attemptInSequence: 1, maxInSequence: 4,
-    startedAtIso: '2026-01-01T00:00:00.000Z', outcome: 'hard-fail', reason: 'synthetic' };
+    startedAtIso: '2026-01-01T00:00:00.000Z', finishedAtIso: '2026-01-01T00:01:30.000Z',
+    durationMs: 90000, finalStatusBits: '0010', outcome: 'hard-fail', reason: 'synthetic' };
   for (history of [
     [{ outcome: 'soft-fail' }, lockout],
     [lockout, null],
+    [lockout, { id: 3, outcome: 'success' }],
+    ...['attemptInSequence', 'maxInSequence', 'startedAtIso', 'reason', 'finishedAtIso', 'durationMs', 'finalStatusBits']
+      .map(field => [lockout, { ...lockout, id: 3, outcome: 'success', [field]: undefined }]),
     [{ ...lockout, id: undefined }],
   ]) {
     const controller = new FireplaceController(logger(), { context: { device: { ip: '192.0.2.40' } } },
@@ -1217,5 +1221,29 @@ test('malformed history entries cannot erase a known hard lockout after terminal
     assert.equal(controller.ignitionTracker.hasRecentHardLockout(), true);
     assert.equal(await controller.igniteFireplace(), false, 'terminal status cannot clear a restored hard lockout');
     assert.equal(sends, 0);
+  }
+});
+
+
+test('atomic history replacement keeps history private under a permissive umask', t => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { IgnitionTracker } = require('../dist/controllers/ignitionTracker');
+  const storage = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'valor-private-history-'));
+  t.after(() => {
+    for (const file of fs.readdirSync(storage)) fs.unlinkSync(path.join(storage, file));
+    fs.rmdirSync(storage);
+  });
+  const historyFile = path.join(storage, 'valor-ignition-history.json');
+  fs.writeFileSync(historyFile, JSON.stringify({ history: [] }), { mode: 0o600 });
+  const previousUmask = process.umask(0o022);
+  try {
+    const tracker = new IgnitionTracker(logger(), storage);
+    tracker.recordAttemptStart(1, 4, 'synthetic');
+    assert.equal(fs.statSync(historyFile).mode & 0o777, 0o600);
+    tracker.recordUnknown(90000, '0000');
+    assert.equal(fs.statSync(historyFile).mode & 0o777, 0o600);
+  } finally {
+    process.umask(previousUmask);
   }
 });

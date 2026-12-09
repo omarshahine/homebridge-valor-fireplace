@@ -191,8 +191,19 @@ export class IgnitionTracker {
       if (!parsed || !Array.isArray(parsed.history)) {
         throw new Error('Invalid ignition history');
       }
+      const validTimestamp = (value: unknown) => typeof value === 'string' && Number.isFinite(Date.parse(value));
       this.history = parsed.history.map((attempt, index): IgnitionAttempt => {
-        if (attempt && Number.isFinite(attempt.id) && outcomes.includes(attempt.outcome)) {
+        const validRecord = attempt && Number.isSafeInteger(attempt.id) && attempt.id > 0
+          && Number.isSafeInteger(attempt.attemptInSequence) && attempt.attemptInSequence >= 0
+          && Number.isSafeInteger(attempt.maxInSequence) && attempt.maxInSequence > 0
+          && validTimestamp(attempt.startedAtIso) && typeof attempt.reason === 'string'
+          && outcomes.includes(attempt.outcome);
+        // Success is the evidence that clears older lockouts. Only trust a
+        // complete outcome record, never a partial success marker.
+        const validSuccess = attempt?.outcome !== 'success'
+          || (validTimestamp(attempt.finishedAtIso) && Number.isFinite(attempt.durationMs)
+            && attempt.durationMs >= 0 && typeof attempt.finalStatusBits === 'string');
+        if (validRecord && validSuccess) {
           return attempt;
         }
         // A damaged record must not erase lockout evidence elsewhere in the
@@ -226,7 +237,7 @@ export class IgnitionTracker {
     try {
       const payload = JSON.stringify({ history: this.history }, null, 2);
       // Keep the previous restart guard intact until the complete replacement is ready.
-      fs.writeFileSync(temporaryPath, payload, { flag: 'wx' });
+      fs.writeFileSync(temporaryPath, payload, { flag: 'wx', mode: 0o600 });
       fs.renameSync(temporaryPath, this.filePath);
     } catch (err) {
       this.warn(`IgnitionTracker: failed to persist history (${(err as Error).message})`);
