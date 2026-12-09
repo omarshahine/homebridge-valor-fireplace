@@ -829,7 +829,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
         // true here keeps requestController from queueing a second-layer
         // 90s retry storm on top of that. An unknown outcome instead keeps
         // On pending; subsequent queue retries wait for fresh status.
-        return !this.ignitionOutcomeUnknown;
+        return !this.ignitionOutcomeUnknown && this.ignitionTracker.canOperate();
       }
       // Ignition succeeded. The receiver lands in Manual by default —
       // fall through so we still apply the user's requested mode (e.g.
@@ -896,13 +896,12 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     if (request.mode === OperationMode.Off) {
       this.abortIgnition();
     }
-    // If a prior session ended in a hard lockout, block everything except
-    // an explicit Off (which can't hurt and may help reconcile state).
-    if (this.ignitionTracker.hasRecentHardLockout() && request.mode !== OperationMode.Off) {
+    // Refresh repaired history before deciding. Explicit Off stays available
+    // even when persisted history still blocks ignition and auxiliary work.
+    if (request.mode !== OperationMode.Off && !this.ignitionTracker.canOperate()) {
       this.log.warn(
-        'Ignoring request — fireplace is in Mertik GV60 hard-lockout state. ' +
-        'Physical intervention required to clear (cycle gas at the wall, paperclip-reset the WiFi module, ' +
-        'or retry ignition from the handheld). Restart homebridge after recovery.',
+        'Ignoring request: ignition history is unresolved or in hard-lockout state. ' +
+        'Resolve history faults or the physical lockout before retrying.',
       );
       return false;
     }

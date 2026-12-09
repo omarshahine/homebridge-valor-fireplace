@@ -159,16 +159,8 @@ export class IgnitionTracker {
 
   /** True if the most recent terminated attempt was a hard lockout. */
   hasRecentHardLockout(): boolean {
-    for (let i = this.history.length - 1; i >= 0; i--) {
-      const a = this.history[i];
-      if (a.outcome === 'success') {
-        return false;
-      }
-      if (a.outcome === 'hard-fail') {
-        return true;
-      }
-    }
-    return false;
+    const newestSuccess = Math.max(0, ...this.history.filter(a => a.outcome === 'success').map(a => a.id));
+    return this.history.some(a => a.outcome === 'hard-fail' && a.id >= newestSuccess);
   }
 
   /** Read-only access for diagnostics or HomeKit fault surfacing. */
@@ -222,6 +214,7 @@ export class IgnitionTracker {
         // Never use existsSync to choose a different safety history. Only a
         // confirmed ENOENT permits first-time legacy migration.
         raw = fs.readFileSync(this.filePath, 'utf-8');
+        documentRead = true;
         this.historyExpected = true;
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
@@ -258,15 +251,15 @@ export class IgnitionTracker {
           throw legacyError;
         }
       }
-      documentRead = true;
       const parsed = JSON.parse(raw);
       const outcomes: AttemptOutcome[] = ['pending', 'success', 'soft-fail', 'hard-fail', 'aborted', 'unknown'];
       if (!parsed || !Array.isArray(parsed.history)) {
         throw new Error('Invalid ignition history');
       }
       const validTimestamp = (value: unknown) => typeof value === 'string' && Number.isFinite(Date.parse(value));
+      let previousId = 0;
       this.history = parsed.history.map((attempt, index): IgnitionAttempt => {
-        const validRecord = attempt && Number.isSafeInteger(attempt.id) && attempt.id > 0
+        const validRecord = attempt && Number.isSafeInteger(attempt.id) && attempt.id > previousId
           && Number.isSafeInteger(attempt.attemptInSequence) && attempt.attemptInSequence >= 0
           && Number.isSafeInteger(attempt.maxInSequence) && attempt.maxInSequence > 0
           && validTimestamp(attempt.startedAtIso) && typeof attempt.reason === 'string'
@@ -279,6 +272,7 @@ export class IgnitionTracker {
             && /^[0-9a-f]{4}$/i.test(attempt.finalStatusBits)
             // Flame on (0x0080), ignition (0x0010) and shutdown (0x0100) cleared.
             && (parseInt(attempt.finalStatusBits, 16) & 0x0190) === 0x0080);
+        previousId = Math.max(previousId, Number.isSafeInteger(attempt?.id) ? attempt.id : 0);
         if (validRecord && validSuccess) {
           return attempt.outcome === 'pending' ? { ...attempt, outcome: 'unknown' } : attempt;
         }
@@ -330,13 +324,15 @@ export class IgnitionTracker {
       const payload = JSON.stringify({ history: this.history }, null, 2);
       // Keep the previous restart guard intact until the complete replacement is ready.
       fs.writeFileSync(temporaryPath, payload, { flag: 'wx', mode: 0o600 });
-      this.ensureExpectedMarker();
       if (createOnly) {
         fs.linkSync(temporaryPath, this.filePath);
+        this.historyExpected = true;
+        this.ensureExpectedMarker();
       } else {
+        this.ensureExpectedMarker();
         fs.renameSync(temporaryPath, this.filePath);
+        this.historyExpected = true;
       }
-      this.historyExpected = true;
     } catch (err) {
       this.warn(`IgnitionTracker: failed to persist history (${(err as Error).message})`);
       if (required) {

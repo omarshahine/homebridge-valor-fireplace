@@ -237,7 +237,7 @@ test('unresolved ignition defers temperature-only and auxiliary requests but per
   let shutdowns = 0;
   Object.assign(controller, { log: logger(), ignitionOutcomeUnknown: true,
     lastStatus: { mode: OperationMode.Off, igniting: true },
-    ignitionTracker: { hasRecentHardLockout: () => false },
+    ignitionTracker: { hasRecentHardLockout: () => false, canOperate: () => true },
     stopStatusSubscription: () => {}, startStatusSubscription: () => {}, delay: async () => {},
     sendCommand: () => { commands++; }, guardFlameOff: async () => { shutdowns++; return false; },
     enforceNoManualMode: () => {} });
@@ -352,7 +352,7 @@ test('shutdown ceiling and hard-lockout warnings never use the limiter', async t
   Object.assign(controller, {
     log, warn: () => assert.fail('safety warning went through limiter'),
     sendCommand: () => {}, emit: () => {},
-    ignitionTracker: { hasRecentHardLockout: () => true },
+    ignitionTracker: { hasRecentHardLockout: () => true, canOperate: () => false },
   });
   const ceiling = FireplaceController.SHUTDOWN_CEILING_MS;
   FireplaceController.SHUTDOWN_CEILING_MS = 0;
@@ -818,7 +818,7 @@ test('an On during shutdown retries after settling and can be superseded by Off'
   const fireplace = Object.create(FireplaceController.prototype);
   let ignites = 0;
   Object.assign(fireplace, { log: logger(), lastStatus: { mode: OperationMode.Off,
-    guardFlameOn: false, shuttingDown: true }, ignitionTracker: { hasRecentHardLockout: () => false },
+    guardFlameOn: false, shuttingDown: true }, ignitionTracker: { hasRecentHardLockout: () => false, canOperate: () => true },
     abortIgnition: () => {}, stopStatusSubscription: () => {}, startStatusSubscription: () => {},
     delay: async () => {}, setTemperature: async () => {},
     igniteFireplace: async function () {
@@ -916,7 +916,7 @@ test('a new On with an unknown ignition outcome retries after fresh settled stat
   let ignites = 0;
   Object.assign(fireplace, { log: logger(), ignitionOutcomeUnknown: true,
     lastStatus: { mode: OperationMode.Off, guardFlameOn: false, igniting: false, shuttingDown: false },
-    ignitionTracker: { hasRecentHardLockout: () => false }, emit: () => {}, enforceNoManualMode: () => {},
+    ignitionTracker: { hasRecentHardLockout: () => false, canOperate: () => true }, emit: () => {}, enforceNoManualMode: () => {},
     stopStatusSubscription: () => {}, startStatusSubscription: () => {}, delay: async () => {},
     setTemperature: async () => {}, igniteFireplace: async function () {
       if (this.ignitionOutcomeUnknown) return false;
@@ -983,7 +983,7 @@ test('a same-mode On stays queued while a controller-initiated shutdown is pendi
   let ignites = 0;
   Object.assign(fireplace, { log: logger(), lastStatus: { mode: OperationMode.Temperature, guardFlameOn: true },
     pendingShutdown: new Promise(resolve => { finishShutdown = resolve; }),
-    ignitionTracker: { hasRecentHardLockout: () => false },
+    ignitionTracker: { hasRecentHardLockout: () => false, canOperate: () => true },
     startStatusSubscription: () => {}, stopStatusSubscription: () => {}, delay: async () => {},
     setTemperature: async () => {}, igniteFireplace: async () => { ignites++; return true; } });
   const queue = new RequestController(logger(), fireplace);
@@ -1067,7 +1067,7 @@ test('real Active On is retained during a controller-initiated shutdown with cac
   let ignites = 0;
   Object.assign(fireplace, { log: logger(), lastStatus: { mode: OperationMode.Temperature, guardFlameOn: true },
     reachable: () => true, pendingShutdown: new Promise(resolve => { finishShutdown = resolve; }),
-    ignitionTracker: { hasRecentHardLockout: () => false },
+    ignitionTracker: { hasRecentHardLockout: () => false, canOperate: () => true },
     startStatusSubscription: () => {}, stopStatusSubscription: () => {}, delay: async () => {},
     setTemperature: async () => {}, igniteFireplace: async () => { ignites++; return true; } });
   const { accessory, active } = activeSetterHarness(fireplace);
@@ -1459,4 +1459,102 @@ test('legacy migration cannot overwrite a receiver history created during migrat
   assert.equal(tracker.canOperate(), false);
   assert.equal(tracker.hasRecentHardLockout(), true);
   assert.equal(fs.readFileSync(receiverFile, 'utf-8'), lockout);
+});
+
+
+test('only a strictly newer success can clear hard-lockout evidence', t => {
+  const fs = require('node:fs');
+  const { IgnitionTracker } = require('../dist/controllers/ignitionTracker');
+  const attempt = { attemptInSequence: 1, maxInSequence: 4, reason: 'synthetic',
+    startedAtIso: '2026-01-01T00:00:00.000Z', finishedAtIso: '2026-01-01T00:01:30.000Z', durationMs: 90000 };
+  let successId;
+  t.mock.method(fs, 'readFileSync', () => JSON.stringify({ history: [
+    { ...attempt, id: 2, outcome: 'hard-fail', finalStatusBits: '0010' },
+    { ...attempt, id: successId, outcome: 'success', finalStatusBits: '0080' },
+  ] }));
+  t.mock.method(fs, 'writeFileSync', () => {});
+  for (successId of [1, 2, 3]) {
+    const tracker = new IgnitionTracker(logger(), '/synthetic-storage');
+    assert.equal(tracker.hasRecentHardLockout(), successId <= 2);
+    assert.equal(tracker.canOperate(), successId > 2);
+  }
+});
+
+test('history-blocked On reports failure through the normal HomeKit request path', async t => {
+  const fs = require('node:fs');
+  t.mock.method(FireplaceController.prototype, 'startStatusSubscription', () => {});
+  t.mock.method(fs, 'readFileSync', () => '{');
+  t.mock.method(fs, 'writeFileSync', () => {});
+  const controller = new FireplaceController(logger(), { context: { device: { ip: '192.0.2.90' } } },
+    { api: { user: { storagePath: () => '/synthetic-storage' } } });
+  let sends = 0;
+  controller.sendCommand = () => { sends++; };
+  controller.enforceNoManualMode = () => {};
+  controller.delay = async () => {};
+  controller.processStatusResponse('0'.repeat(106));
+  assert.equal(await controller.request({ mode: OperationMode.Temperature }), false);
+  assert.equal(sends, 0);
+});
+
+test('normal On and aux requests recover after verified history replaces a cached lockout', async t => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  t.mock.method(FireplaceController.prototype, 'startStatusSubscription', () => {});
+  const storage = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'valor-repaired-history-'));
+  t.after(() => {
+    for (const file of fs.readdirSync(storage)) fs.unlinkSync(path.join(storage, file));
+    fs.rmdirSync(storage);
+  });
+  const { IgnitionTracker } = require('../dist/controllers/ignitionTracker');
+  const history = new IgnitionTracker(logger(), storage, '192.0.2.100');
+  history.recordAttemptStart(1, 4, 'synthetic');
+  history.recordHardLockout(90000, '0010');
+  const controller = new FireplaceController(logger(), { context: { device: { ip: '192.0.2.100' } } },
+    { api: { user: { storagePath: () => storage } } });
+  const commands = [];
+  controller.sendCommand = command => { commands.push(command); };
+  controller.enforceNoManualMode = () => {};
+  controller.delay = async () => {};
+  controller.processStatusResponse('0'.repeat(106));
+  controller.waitForIgnitionOutcome = async () => {
+    controller.processStatusResponse('0'.repeat(16) + '0080' + '0'.repeat(86));
+    return 'success';
+  };
+  assert.equal(await controller.request({ mode: OperationMode.Temperature }), false);
+  fs.writeFileSync(history.filePath, JSON.stringify({ history: [] }));
+  assert.equal(await controller.request({ mode: OperationMode.Temperature }), true);
+  assert.equal(await controller.request({ auxOn: true }), true);
+  assert.equal(commands.filter(command => command === '314103').length, 1);
+  assert.ok(commands.includes('32303031030a'));
+});
+
+test('failed legacy migration stays blocked but can retry after its original fault is repaired', t => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { IgnitionTracker } = require('../dist/controllers/ignitionTracker');
+  let failLink = false;
+  const originalLink = fs.linkSync;
+  t.mock.method(fs, 'linkSync', (source, target) => {
+    if (failLink) throw Object.assign(new Error('synthetic migration write failure'), { code: 'EIO' });
+    return originalLink(source, target);
+  });
+  for (const fault of ['malformed', 'write']) {
+    const storage = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'valor-migration-retry-'));
+    t.after(() => {
+      for (const file of fs.readdirSync(storage)) fs.unlinkSync(path.join(storage, file));
+      fs.rmdirSync(storage);
+    });
+    const legacyFile = path.join(storage, 'valor-ignition-history.json');
+    fs.writeFileSync(legacyFile, fault === 'malformed' ? '{' : JSON.stringify({ history: [] }));
+    failLink = fault === 'write';
+    const tracker = new IgnitionTracker(logger(), storage, '192.0.2.110');
+    assert.equal(tracker.canOperate(), false);
+    assert.equal(fs.existsSync(tracker.filePath), false);
+    assert.equal(fs.existsSync(tracker.filePath + '.required'), false);
+    failLink = false;
+    fs.writeFileSync(legacyFile, JSON.stringify({ history: [] }));
+    assert.equal(tracker.canOperate(), true);
+    assert.equal(fs.existsSync(tracker.filePath), true);
+    assert.equal(fs.existsSync(tracker.filePath + '.required'), true);
+  }
 });
