@@ -188,11 +188,23 @@ export class IgnitionTracker {
     try {
       const parsed = JSON.parse(fs.readFileSync(historyPath, 'utf-8'));
       const outcomes: AttemptOutcome[] = ['pending', 'success', 'soft-fail', 'hard-fail', 'aborted', 'unknown'];
-      if (!parsed || !Array.isArray(parsed.history) || parsed.history.some(attempt =>
-        !attempt || !Number.isFinite(attempt.id) || !outcomes.includes(attempt.outcome))) {
+      if (!parsed || !Array.isArray(parsed.history)) {
         throw new Error('Invalid ignition history');
       }
-      this.history = parsed.history;
+      this.history = parsed.history.map((attempt, index): IgnitionAttempt => {
+        if (attempt && Number.isFinite(attempt.id) && outcomes.includes(attempt.outcome)) {
+          return attempt;
+        }
+        // A damaged record must not erase lockout evidence elsewhere in the
+        // history, or downgrade its own known lockout to temporary uncertainty.
+        this.warn('IgnitionTracker: malformed history entry; preserving known lockouts and receiver uncertainty');
+        return {
+          id: index + 1, attemptInSequence: 0, maxInSequence: IgnitionTracker.MAX_ATTEMPTS,
+          startedAtIso: new Date().toISOString(),
+          outcome: attempt?.outcome === 'hard-fail' ? 'hard-fail' : 'unknown',
+          reason: 'Malformed ignition history entry',
+        };
+      });
       this.log.debug(`IgnitionTracker: loaded ${this.history.length} historical attempts from ${historyPath}`);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') {

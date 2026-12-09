@@ -1175,3 +1175,47 @@ test('unreadable or malformed history restores an unknown restart guard', t => {
     assert.equal(tracker.getHistory().at(-1)?.outcome, 'unknown');
   }
 });
+
+
+test('merged Off and aux waits for confirmed shutdown even after the pending flag clears', async t => {
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  const controller = Object.create(FireplaceController.prototype);
+  const commands = [];
+  Object.assign(controller, {
+    log: logger(), lastStatus: { mode: OperationMode.Manual, guardFlameOn: true, igniting: false },
+    delay: async ms => { now += ms; }, waitForNextStatus: async () => undefined,
+    sendCommand: command => commands.push(command), emit: () => {},
+    setAux: () => commands.push('aux'),
+  });
+  assert.equal(await controller.applyRequest({ mode: OperationMode.Off, auxOn: true }, OperationMode.Manual), false);
+  assert.equal(controller.pendingShutdown, undefined, 'production shutdown cleanup must have run');
+  assert.ok(commands.includes('313003'), 'explicit Off must still be sent');
+  assert.equal(commands.includes('aux'), false, 'a shutdown timeout cannot authorize merged aux');
+});
+
+test('malformed history entries cannot erase a known hard lockout after terminal status', async t => {
+  const fs = require('node:fs');
+  t.mock.method(FireplaceController.prototype, 'startStatusSubscription', () => {});
+  t.mock.method(fs, 'existsSync', () => true);
+  let history;
+  t.mock.method(fs, 'readFileSync', () => JSON.stringify({ history }));
+  const lockout = { id: 2, attemptInSequence: 1, maxInSequence: 4,
+    startedAtIso: '2026-01-01T00:00:00.000Z', outcome: 'hard-fail', reason: 'synthetic' };
+  for (history of [
+    [{ outcome: 'soft-fail' }, lockout],
+    [lockout, null],
+    [{ ...lockout, id: undefined }],
+  ]) {
+    const controller = new FireplaceController(logger(), { context: { device: { ip: '192.0.2.40' } } },
+      { api: { user: { storagePath: () => '/synthetic-storage' } } });
+    let sends = 0;
+    controller.sendCommand = () => { sends++; };
+    controller.enforceNoManualMode = () => {};
+    controller.waitForIgnitionOutcome = async () => 'success';
+    controller.processStatusResponse('0'.repeat(106));
+    assert.equal(controller.ignitionTracker.hasRecentHardLockout(), true);
+    assert.equal(await controller.igniteFireplace(), false, 'terminal status cannot clear a restored hard lockout');
+    assert.equal(sends, 0);
+  }
+});
