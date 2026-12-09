@@ -103,3 +103,12 @@ and 22.13.0 development minimums and Node 24. Publishing uses Node 24 with npm
 
 `npm pack` rebuilds `dist` through `prepack`. `npm publish` also runs lint before
 packing. No manually generated `dist` directory is needed.
+
+
+### Ignition history safety
+
+The plugin blocks ignition and auxiliary commands when saved ignition history is unreadable, damaged, contradictory, missing after previously being created, or records a hard lockout. Fresh receiver status cannot clear these history faults. Explicit Off remains available, including when an Off request also contains an auxiliary change (the auxiliary change stays blocked).
+
+Each receiver's history has a companion `.required` marker in Homebridge storage. Keep both files when moving or restoring storage. The marker prevents a missing history file from silently resetting the safety guard. Resolve file access errors or restore a verified history backup before retrying. Hardware lockouts still require physical recovery.
+
+On upgrade, valid legacy history is migrated only after the receiver-specific file is confirmed absent. Migration cannot overwrite a receiver-specific file, and later checks always begin with the receiver-specific history.
