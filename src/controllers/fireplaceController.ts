@@ -957,6 +957,11 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     await this.delay(5_000);
     if ((!request.temperature || request.temperature > 0.0) && request.auxOn !== undefined) {
       await this.delay(8_000);
+      // The mode operation and delays may have left the receiver unresolved.
+      // Aux is never an explicit Off, even when merged with a shutdown request.
+      if (this.shouldDeferRequest(undefined)) {
+        return false;
+      }
       this.setAux(request.auxOn);
       await this.delay(5_000);
     }

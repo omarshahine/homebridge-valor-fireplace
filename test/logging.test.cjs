@@ -1110,3 +1110,68 @@ test('actual checkout npm pack contains only runtime output and public package m
     fs.rmSync(destination, { recursive: true, force: true });
   }
 });
+
+
+test('merged mode and aux requests recheck uncertainty immediately before aux', async () => {
+  for (const mode of [OperationMode.Temperature, OperationMode.Off]) {
+    for (const transitionDuringDelay of [false, true]) {
+      const controller = Object.create(FireplaceController.prototype);
+      let auxCommands = 0;
+      let delays = 0;
+      const transition = () => {
+        if (mode === OperationMode.Off) controller.pendingShutdown = true;
+        else controller.ignitionOutcomeUnknown = true;
+      };
+      Object.assign(controller, {
+        setMode: async () => { if (!transitionDuringDelay) transition(); return false; },
+        guardFlameOff: async () => { if (!transitionDuringDelay) transition(); return false; },
+        delay: async () => { if (++delays === 2 && transitionDuringDelay) transition(); },
+        setAux: () => { auxCommands++; },
+      });
+      assert.equal(await controller.applyRequest({ mode, auxOn: true }, OperationMode.Manual), false);
+      assert.equal(auxCommands, 0, 'unresolved mode transition must defer merged aux');
+    }
+  }
+});
+
+test('history updates replace atomically and failed writes preserve the restart guard', t => {
+  const fs = require('node:fs');
+  const { IgnitionTracker } = require('../dist/controllers/ignitionTracker');
+  const files = new Map();
+  t.mock.method(fs, 'existsSync', name => files.has(name));
+  t.mock.method(fs, 'readFileSync', name => {
+    if (!files.has(name)) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    return files.get(name);
+  });
+  let failWrite = false;
+  t.mock.method(fs, 'writeFileSync', (name, payload) => {
+    files.set(name, failWrite ? '{' : payload);
+    if (failWrite) throw new Error('synthetic disk full');
+  });
+  t.mock.method(fs, 'renameSync', (from, to) => { files.set(to, files.get(from)); files.delete(from); });
+  t.mock.method(fs, 'unlinkSync', name => files.delete(name));
+  const tracker = new IgnitionTracker(logger(), '/synthetic-storage');
+  tracker.recordAttemptStart(1, 4, 'synthetic');
+  const saved = files.get('/synthetic-storage/valor-ignition-history.json');
+  failWrite = true;
+  tracker.recordUnknown(90000, '0000');
+  assert.equal(files.get('/synthetic-storage/valor-ignition-history.json'), saved);
+  assert.equal(files.size, 1, 'failed temporary writes are cleaned up');
+  assert.equal(new IgnitionTracker(logger(), '/synthetic-storage').getHistory().at(-1).outcome, 'unknown');
+});
+
+test('unreadable or malformed history restores an unknown restart guard', t => {
+  const fs = require('node:fs');
+  const { IgnitionTracker } = require('../dist/controllers/ignitionTracker');
+  t.mock.method(fs, 'existsSync', () => true);
+  let contents;
+  t.mock.method(fs, 'readFileSync', () => {
+    if (contents instanceof Error) throw contents;
+    return contents;
+  });
+  for (contents of ['{', '{}', '{"history":[null]}', '{"history":[{"outcome":"invalid"}]}',
+    Object.assign(new Error('synthetic denied'), { code: 'EACCES' })]) {
+    const tracker = new IgnitionTracker(logger(), '/synthetic-storage');
+    assert.equal(tracker.getHistory().at(-1)?.outcome, 'unknown');
+  }
+});

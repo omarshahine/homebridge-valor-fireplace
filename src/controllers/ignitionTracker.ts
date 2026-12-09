@@ -1,6 +1,6 @@
 import { createWarningLogger } from '../logging';
 import * as fs from 'fs';
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import * as path from 'path';
 import { Logger } from 'homebridge';
 
@@ -186,17 +186,23 @@ export class IgnitionTracker {
       return;
     }
     try {
-      if (fs.existsSync(historyPath)) {
-        const raw = fs.readFileSync(historyPath, 'utf-8');
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed.history)) {
-          this.history = parsed.history;
-          this.log.debug(`IgnitionTracker: loaded ${this.history.length} historical attempts from ${historyPath}`);
-        }
+      const parsed = JSON.parse(fs.readFileSync(historyPath, 'utf-8'));
+      const outcomes: AttemptOutcome[] = ['pending', 'success', 'soft-fail', 'hard-fail', 'aborted', 'unknown'];
+      if (!parsed || !Array.isArray(parsed.history) || parsed.history.some(attempt =>
+        !attempt || !Number.isFinite(attempt.id) || !outcomes.includes(attempt.outcome))) {
+        throw new Error('Invalid ignition history');
       }
+      this.history = parsed.history;
+      this.log.debug(`IgnitionTracker: loaded ${this.history.length} historical attempts from ${historyPath}`);
     } catch (err) {
-      this.warn(`IgnitionTracker: failed to read history (${(err as Error).message}); starting fresh`);
-      this.history = [];
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return;
+      }
+      this.warn(`IgnitionTracker: failed to read history (${(err as Error).message}); receiver state unknown`);
+      this.history = [{
+        id: 1, attemptInSequence: 0, maxInSequence: IgnitionTracker.MAX_ATTEMPTS,
+        startedAtIso: new Date().toISOString(), outcome: 'unknown', reason: 'Ignition history unavailable',
+      }];
     }
   }
 
@@ -204,13 +210,24 @@ export class IgnitionTracker {
     if (!this.filePath) {
       return;
     }
+    const temporaryPath = `${this.filePath}.${randomUUID()}.tmp`;
     try {
       const payload = JSON.stringify({ history: this.history }, null, 2);
-      fs.writeFileSync(this.filePath, payload);
+      // Keep the previous restart guard intact until the complete replacement is ready.
+      fs.writeFileSync(temporaryPath, payload, { flag: 'wx' });
+      fs.renameSync(temporaryPath, this.filePath);
     } catch (err) {
       this.warn(`IgnitionTracker: failed to persist history (${(err as Error).message})`);
       if (required) {
         throw err;
+      }
+    } finally {
+      try {
+        fs.unlinkSync(temporaryPath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+          this.warn(`IgnitionTracker: failed to clean temporary history (${(err as Error).message})`);
+        }
       }
     }
   }
