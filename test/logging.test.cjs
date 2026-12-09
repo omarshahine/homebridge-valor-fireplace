@@ -1207,6 +1207,8 @@ test('malformed history entries cannot erase a known hard lockout after terminal
     [{ outcome: 'soft-fail' }, lockout],
     [lockout, null],
     [lockout, { id: 3, outcome: 'success' }],
+    ...['', '0000', '0010', '0090', '0180', 'zzzz', '80', '000080']
+      .map(finalStatusBits => [lockout, { ...lockout, id: 3, outcome: 'success', finalStatusBits }]),
     ...['attemptInSequence', 'maxInSequence', 'startedAtIso', 'reason', 'finishedAtIso', 'durationMs', 'finalStatusBits']
       .map(field => [lockout, { ...lockout, id: 3, outcome: 'success', [field]: undefined }]),
     [{ ...lockout, id: undefined }],
@@ -1245,5 +1247,60 @@ test('atomic history replacement keeps history private under a permissive umask'
     assert.equal(fs.statSync(historyFile).mode & 0o777, 0o600);
   } finally {
     process.umask(previousUmask);
+  }
+});
+
+
+test('unreadable history cannot be replaced after terminal status and recovered lockouts still block ignition', async t => {
+  const fs = require('node:fs');
+  t.mock.method(FireplaceController.prototype, 'startStatusSubscription', () => {});
+  let readError;
+  let recoveredHistory = [];
+  let scoped = true;
+  t.mock.method(fs, 'existsSync', () => scoped);
+  t.mock.method(fs, 'readFileSync', () => {
+    if (readError) throw readError;
+    return JSON.stringify({ history: recoveredHistory });
+  });
+  let writes = 0;
+  let renames = 0;
+  t.mock.method(fs, 'writeFileSync', () => { writes++; });
+  t.mock.method(fs, 'renameSync', () => { renames++; });
+  t.mock.method(fs, 'unlinkSync', () => {});
+  for (scoped of [true, false]) {
+    for (const code of ['EACCES', 'EIO']) {
+      readError = Object.assign(new Error('synthetic history read failure'), { code });
+      const controller = new FireplaceController(logger(), { context: { device: { ip: '192.0.2.50' } } },
+        { api: { user: { storagePath: () => '/synthetic-storage' } } });
+      let sends = 0;
+      controller.sendCommand = () => { sends++; };
+      controller.enforceNoManualMode = () => {};
+      controller.waitForIgnitionOutcome = async () => 'success';
+      for (let attempt = 0; attempt < 2; attempt++) {
+        controller.processStatusResponse('0'.repeat(106));
+        await assert.rejects(controller.igniteFireplace(), /synthetic history read failure/);
+      }
+      assert.equal(writes, 0, 'unreadable history must never be overwritten');
+      assert.equal(renames, 0);
+      assert.equal(sends, 0);
+      readError = undefined;
+      recoveredHistory = [{ id: 1, attemptInSequence: 1, maxInSequence: 4,
+        startedAtIso: '2026-01-01T00:00:00.000Z', outcome: 'hard-fail', reason: 'synthetic' }];
+      controller.processStatusResponse('0'.repeat(106));
+      await assert.rejects(controller.igniteFireplace(), /lockout/i);
+      assert.equal(controller.ignitionTracker.hasRecentHardLockout(), true);
+      assert.equal(writes, 0);
+      assert.equal(sends, 0);
+    }
+  }
+  const { IgnitionTracker } = require('../dist/controllers/ignitionTracker');
+  for (const explicitlyReset of [false, true]) {
+    readError = Object.assign(new Error('synthetic history read failure'), { code: 'EACCES' });
+    const tracker = new IgnitionTracker(logger(), '/synthetic-storage');
+    recoveredHistory = [];
+    readError = explicitlyReset ? Object.assign(new Error('synthetic reset'), { code: 'ENOENT' }) : undefined;
+    const previousWrites = writes;
+    assert.doesNotThrow(() => tracker.recordAttemptStart(1, 4, 'synthetic'));
+    assert.equal(writes, previousWrites + 1, 'readable history or explicit removal restores persistence');
   }
 });

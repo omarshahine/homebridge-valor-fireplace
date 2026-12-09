@@ -61,6 +61,8 @@ export class IgnitionTracker {
   private history: IgnitionAttempt[] = [];
   private current: IgnitionAttempt | null = null;
   private readonly filePath?: string;
+  private unreadableHistoryPath?: string;
+  private historyReadError?: Error;
 
   constructor(
     private readonly log: Logger,
@@ -85,6 +87,17 @@ export class IgnitionTracker {
    * Returns the attempt record so callers can reference its id in log lines.
    */
   recordAttemptStart(attemptInSequence: number, maxInSequence: number, reason: string): IgnitionAttempt {
+    if (this.unreadableHistoryPath) {
+      // A fresh receiver packet cannot resolve a lockout in unread history.
+      // Re-read before replacing it, and honor any recovered lockout evidence.
+      this.load(this.unreadableHistoryPath);
+      if (this.historyReadError) {
+        throw this.historyReadError;
+      }
+      if (this.hasRecentHardLockout()) {
+        throw new Error('Recovered ignition history contains a hard lockout');
+      }
+    }
     const id = (this.history[this.history.length - 1]?.id ?? 0) + 1;
     this.current = {
       id,
@@ -186,7 +199,11 @@ export class IgnitionTracker {
       return;
     }
     try {
-      const parsed = JSON.parse(fs.readFileSync(historyPath, 'utf-8'));
+      this.unreadableHistoryPath = historyPath;
+      const raw = fs.readFileSync(historyPath, 'utf-8');
+      this.unreadableHistoryPath = undefined;
+      this.historyReadError = undefined;
+      const parsed = JSON.parse(raw);
       const outcomes: AttemptOutcome[] = ['pending', 'success', 'soft-fail', 'hard-fail', 'aborted', 'unknown'];
       if (!parsed || !Array.isArray(parsed.history)) {
         throw new Error('Invalid ignition history');
@@ -202,7 +219,10 @@ export class IgnitionTracker {
         // complete outcome record, never a partial success marker.
         const validSuccess = attempt?.outcome !== 'success'
           || (validTimestamp(attempt.finishedAtIso) && Number.isFinite(attempt.durationMs)
-            && attempt.durationMs >= 0 && typeof attempt.finalStatusBits === 'string');
+            && attempt.durationMs >= 0 && typeof attempt.finalStatusBits === 'string'
+            && /^[0-9a-f]{4}$/i.test(attempt.finalStatusBits)
+            // Flame on (0x0080), ignition (0x0010) and shutdown (0x0100) cleared.
+            && (parseInt(attempt.finalStatusBits, 16) & 0x0190) === 0x0080);
         if (validRecord && validSuccess) {
           return attempt;
         }
@@ -219,7 +239,12 @@ export class IgnitionTracker {
       this.log.debug(`IgnitionTracker: loaded ${this.history.length} historical attempts from ${historyPath}`);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        this.unreadableHistoryPath = undefined;
+        this.historyReadError = undefined;
         return;
+      }
+      if (this.unreadableHistoryPath) {
+        this.historyReadError = err as Error;
       }
       this.warn(`IgnitionTracker: failed to read history (${(err as Error).message}); receiver state unknown`);
       this.history = [{
