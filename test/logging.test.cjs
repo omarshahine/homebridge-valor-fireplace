@@ -865,8 +865,10 @@ test('legacy hard lockout is restored on upgrade and scoped history takes preced
   legacy.recordHardLockout(90000, '0010');
   const receiver = new IgnitionTracker(logger(), storage, '192.0.2.30');
   assert.equal(receiver.hasRecentHardLockout(), true, 'legacy safety state survives upgrade');
-  receiver.recordAttemptStart(1, 4, 'synthetic');
-  receiver.recordSuccess(10000, '0080');
+  assert.throws(() => receiver.recordAttemptStart(1, 4, 'synthetic'), /lockout/);
+  // Model an explicit operator repair after recovery, not an automatic retry.
+  fs.writeFileSync(receiver.filePath, JSON.stringify({ history: [{ ...receiver.getHistory().at(-1),
+    outcome: 'success', finishedAtIso: '2026-01-01T00:01:00.000Z', durationMs: 10000, finalStatusBits: '0080' }] }));
   assert.equal(new IgnitionTracker(logger(), storage).hasRecentHardLockout(), true);
   assert.equal(new IgnitionTracker(logger(), storage, '192.0.2.30').hasRecentHardLockout(), false,
     'scoped recovery takes precedence over obsolete shared lockout');
@@ -1123,10 +1125,11 @@ test('merged mode and aux requests recheck uncertainty immediately before aux', 
         else controller.ignitionOutcomeUnknown = true;
       };
       Object.assign(controller, {
+        log: logger(), ignitionTracker: { canOperate: () => true },
         setMode: async () => { if (!transitionDuringDelay) transition(); return transitionDuringDelay; },
         guardFlameOff: async () => { if (!transitionDuringDelay) transition(); return transitionDuringDelay; },
         delay: async () => { if (++delays === 2 && transitionDuringDelay) transition(); },
-        setAux: () => { auxCommands++; },
+        sendCommand: () => { auxCommands++; },
       });
       assert.equal(await controller.applyRequest({ mode, auxOn: true }, OperationMode.Manual), false);
       assert.equal(auxCommands, 0, 'unresolved mode transition must defer merged aux');
@@ -1156,7 +1159,7 @@ test('history updates replace atomically and failed writes preserve the restart 
   failWrite = true;
   tracker.recordUnknown(90000, '0000');
   assert.equal(files.get('/synthetic-storage/valor-ignition-history.json'), saved);
-  assert.equal(files.size, 1, 'failed temporary writes are cleaned up');
+  assert.equal(files.size, 2, 'only the original history and its required marker remain');
   assert.equal(new IgnitionTracker(logger(), '/synthetic-storage').getHistory().at(-1).outcome, 'unknown');
 });
 
@@ -1264,7 +1267,7 @@ test('unreadable history cannot be replaced after terminal status and recovered 
   });
   let writes = 0;
   let renames = 0;
-  t.mock.method(fs, 'writeFileSync', () => { writes++; });
+  t.mock.method(fs, 'writeFileSync', name => { if (!name.endsWith('.required')) writes++; });
   t.mock.method(fs, 'renameSync', () => { renames++; });
   t.mock.method(fs, 'unlinkSync', () => {});
   for (scoped of [true, false]) {
@@ -1276,9 +1279,13 @@ test('unreadable history cannot be replaced after terminal status and recovered 
       controller.sendCommand = () => { sends++; };
       controller.enforceNoManualMode = () => {};
       controller.waitForIgnitionOutcome = async () => 'success';
+      controller.guardFlameOff = async () => true;
+      controller.delay = async () => {};
       for (let attempt = 0; attempt < 2; attempt++) {
         controller.processStatusResponse('0'.repeat(106));
-        await assert.rejects(controller.igniteFireplace(), /synthetic history read failure/);
+        assert.equal(await controller.igniteFireplace(), false);
+        assert.equal(controller.setAux(true), false);
+        assert.equal(await controller.applyRequest({ mode: OperationMode.Off, auxOn: false }, OperationMode.Off), false);
       }
       assert.equal(writes, 0, 'unreadable history must never be overwritten');
       assert.equal(renames, 0);
@@ -1287,7 +1294,7 @@ test('unreadable history cannot be replaced after terminal status and recovered 
       recoveredHistory = [{ id: 1, attemptInSequence: 1, maxInSequence: 4,
         startedAtIso: '2026-01-01T00:00:00.000Z', outcome: 'hard-fail', reason: 'synthetic' }];
       controller.processStatusResponse('0'.repeat(106));
-      await assert.rejects(controller.igniteFireplace(), /lockout/i);
+      assert.equal(await controller.igniteFireplace(), false);
       assert.equal(controller.ignitionTracker.hasRecentHardLockout(), true);
       assert.equal(writes, 0);
       assert.equal(sends, 0);
@@ -1300,7 +1307,156 @@ test('unreadable history cannot be replaced after terminal status and recovered 
     recoveredHistory = [];
     readError = explicitlyReset ? Object.assign(new Error('synthetic reset'), { code: 'ENOENT' }) : undefined;
     const previousWrites = writes;
-    assert.doesNotThrow(() => tracker.recordAttemptStart(1, 4, 'synthetic'));
-    assert.equal(writes, previousWrites + 1, 'readable history or explicit removal restores persistence');
+    if (explicitlyReset) {
+      assert.throws(() => tracker.recordAttemptStart(1, 4, 'synthetic'));
+      assert.equal(writes, previousWrites, 'missing-but-expected history remains blocked until operator recovery');
+    } else {
+      assert.doesNotThrow(() => tracker.recordAttemptStart(1, 4, 'synthetic'));
+      assert.equal(writes, previousWrites + 1, 'readable safe history restores persistence');
+    }
   }
+});
+
+
+test('hard lockout blocks direct and merged Off auxiliary commands after confirmed shutdown', async () => {
+  const { IgnitionTracker } = require('../dist/controllers/ignitionTracker');
+  const tracker = new IgnitionTracker(logger());
+  tracker.recordAttemptStart(1, 4, 'synthetic');
+  tracker.recordHardLockout(90000, '0010');
+  const controller = Object.create(FireplaceController.prototype);
+  const commands = [];
+  Object.assign(controller, { log: logger(), ignitionTracker: tracker, delay: async () => {},
+    guardFlameOff: async () => true, lastStatus: { mode: OperationMode.Off },
+    sendCommand: command => commands.push(command) });
+  assert.equal(await controller.applyRequest({ mode: OperationMode.Off, auxOn: true }, OperationMode.Manual), false);
+  controller.setAux(false);
+  assert.deepEqual(commands, []);
+});
+
+test('receiver history is retried after inaccessible startup without consulting legacy history', () => {
+  const fs = require('node:fs');
+  const { IgnitionTracker } = require('../dist/controllers/ignitionTracker');
+  const originalRead = fs.readFileSync;
+  const originalExists = fs.existsSync;
+  const originalWrite = fs.writeFileSync;
+  let inaccessible = true;
+  const reads = [];
+  let writes = 0;
+  fs.existsSync = () => false;
+  fs.readFileSync = name => {
+    reads.push(name);
+    if (inaccessible) throw Object.assign(new Error('synthetic inaccessible directory'), { code: 'EACCES' });
+    if (name.endsWith('/valor-ignition-history.json')) throw Object.assign(new Error('missing legacy'), { code: 'ENOENT' });
+    return JSON.stringify({ history: [{ id: 1, attemptInSequence: 1, maxInSequence: 4,
+      startedAtIso: '2026-01-01T00:00:00.000Z', outcome: 'hard-fail', reason: 'synthetic' }] });
+  };
+  fs.writeFileSync = name => { if (!name.endsWith('.required')) writes++; };
+  try {
+    const tracker = new IgnitionTracker(logger(), '/synthetic-storage', '192.0.2.60');
+    inaccessible = false;
+    assert.throws(() => tracker.recordAttemptStart(1, 4, 'synthetic'));
+    assert.equal(reads.some(name => name.endsWith('/valor-ignition-history.json')), false);
+    assert.equal(writes, 0);
+  } finally {
+    fs.readFileSync = originalRead;
+    fs.existsSync = originalExists;
+    fs.writeFileSync = originalWrite;
+  }
+});
+
+test('truncated and invalid history remains blocked after settled receiver status without replacement', async t => {
+  const fs = require('node:fs');
+  t.mock.method(FireplaceController.prototype, 'startStatusSubscription', () => {});
+  t.mock.method(fs, 'existsSync', () => true);
+  let contents;
+  t.mock.method(fs, 'readFileSync', () => contents);
+  let writes = 0;
+  t.mock.method(fs, 'writeFileSync', name => { if (!name.endsWith('.required')) writes++; });
+  t.mock.method(fs, 'renameSync', () => {});
+  t.mock.method(fs, 'unlinkSync', () => {});
+  for (contents of ['{"history":[{"outcome":"hard-fail"}', '{}', '{"history":[{"id":1,"outcome":"success"}]}']) {
+    const controller = new FireplaceController(logger(), { context: { device: { ip: '192.0.2.70' } } },
+      { api: { user: { storagePath: () => '/synthetic-storage' } } });
+    let commands = 0;
+    controller.sendCommand = () => { commands++; };
+    controller.enforceNoManualMode = () => {};
+    controller.waitForIgnitionOutcome = async () => 'success';
+    controller.guardFlameOff = async () => true;
+    controller.delay = async () => {};
+    controller.processStatusResponse('0'.repeat(106));
+    try { await controller.igniteFireplace(); } catch { /* Fail closed may report a persistence error. */ }
+    try { controller.setAux(true); } catch { /* Both protected sends must remain blocked. */ }
+    assert.equal(await controller.applyRequest({ mode: OperationMode.Off, auxOn: false }, OperationMode.Off), false);
+    assert.equal(commands, 0);
+    assert.equal(writes, 0);
+  }
+});
+
+
+test('missing expected history stays blocked for ignition and aux across restart', async t => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { IgnitionTracker } = require('../dist/controllers/ignitionTracker');
+  const storage = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'valor-required-history-'));
+  t.after(() => {
+    for (const file of fs.readdirSync(storage)) fs.unlinkSync(path.join(storage, file));
+    fs.rmdirSync(storage);
+  });
+  const tracker = new IgnitionTracker(logger(), storage);
+  tracker.recordAttemptStart(1, 4, 'synthetic');
+  const historyFile = path.join(storage, 'valor-ignition-history.json');
+  fs.unlinkSync(historyFile);
+  for (const blockedTracker of [tracker, new IgnitionTracker(logger(), storage)]) {
+    const controller = Object.create(FireplaceController.prototype);
+    let sends = 0;
+    Object.assign(controller, { log: logger(), ignitionTracker: blockedTracker, lastStatus: { mode: OperationMode.Off },
+      sendCommand: () => { sends++; }, delay: async () => {}, guardFlameOff: async () => true });
+    assert.equal(await controller.igniteFireplace(), false);
+    assert.equal(controller.setAux(true), false);
+    assert.equal(await controller.applyRequest({ mode: OperationMode.Off, auxOn: false }, OperationMode.Off), false);
+    assert.equal(sends, 0);
+    assert.equal(fs.existsSync(historyFile), false);
+  }
+});
+
+
+test('healthy settled history permits direct and merged auxiliary controls', async () => {
+  const { IgnitionTracker } = require('../dist/controllers/ignitionTracker');
+  const controller = Object.create(FireplaceController.prototype);
+  const commands = [];
+  Object.assign(controller, { log: logger(), ignitionTracker: new IgnitionTracker(logger()),
+    lastStatus: { mode: OperationMode.Off }, delay: async () => {}, guardFlameOff: async () => true,
+    sendCommand: command => commands.push(command) });
+  assert.equal(controller.setAux(true), true);
+  assert.equal(await controller.applyRequest({ mode: OperationMode.Off, auxOn: false }, OperationMode.Off), true);
+  assert.deepEqual(commands, ['32303031030a', '32303030030a']);
+});
+
+
+test('legacy migration cannot overwrite a receiver history created during migration', t => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { IgnitionTracker } = require('../dist/controllers/ignitionTracker');
+  const storage = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'valor-migration-race-'));
+  t.after(() => {
+    for (const file of fs.readdirSync(storage)) fs.unlinkSync(path.join(storage, file));
+    fs.rmdirSync(storage);
+  });
+  const attempt = { id: 1, attemptInSequence: 1, maxInSequence: 4, reason: 'synthetic',
+    startedAtIso: '2026-01-01T00:00:00.000Z', finishedAtIso: '2026-01-01T00:01:30.000Z', durationMs: 90000 };
+  fs.writeFileSync(path.join(storage, 'valor-ignition-history.json'), JSON.stringify({ history: [
+    { ...attempt, outcome: 'success', finalStatusBits: '0080' },
+  ] }));
+  const lockout = JSON.stringify({ history: [{ ...attempt, outcome: 'hard-fail', finalStatusBits: '0010' }] });
+  const originalLink = fs.linkSync;
+  let receiverFile;
+  t.mock.method(fs, 'linkSync', (source, target) => {
+    receiverFile = target;
+    fs.writeFileSync(target, lockout, { flag: 'wx', mode: 0o600 });
+    return originalLink(source, target);
+  });
+  const tracker = new IgnitionTracker(logger(), storage, '192.0.2.80');
+  assert.equal(tracker.canOperate(), false);
+  assert.equal(tracker.hasRecentHardLockout(), true);
+  assert.equal(fs.readFileSync(receiverFile, 'utf-8'), lockout);
 });

@@ -342,16 +342,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
       this.log.debug('Ignore — an ignition sequence is already in progress!');
       return false;
     }
-    if (this.ignitionTracker.hasRecentHardLockout()) {
-      this.log.error(
-        '[ignite] Refusing to attempt — prior session ended in hard lockout. ' +
-        'Manual intervention required (cycle gas at the wall, paperclip-reset the WiFi module, ' +
-        'or retry ignition from the handheld). Restart homebridge after recovery to clear this state.',
-      );
-      return false;
-    }
-    if (this.ignitionOutcomeUnknown || this.lastStatus?.igniting || this.lastStatus?.shuttingDown) {
-      this.log.warn('[ignite] Receiver state is unconfirmed or transitioning; waiting for fresh settled status before ignition');
+    if (!this.canSendIgnitionOrAux()) {
       return false;
     }
     this.ignitionAbortRequested = false;
@@ -361,6 +352,9 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
       for (let attempt = 1; attempt <= max; attempt++) {
         if (this.ignitionAbortRequested) {
           this.log.info(`[ignite] Attempt sequence aborted by user request before attempt ${attempt} of ${max}`);
+          return false;
+        }
+        if (!this.canSendIgnitionOrAux()) {
           return false;
         }
         this.log.info(`[ignite] Attempt ${attempt} of ${max}: sending Ignite command`);
@@ -871,9 +865,13 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     return true;
   }
 
-  setAux(on: boolean) {
+  setAux(on: boolean): boolean {
+    if (!this.canSendIgnitionOrAux()) {
+      return false;
+    }
     this.log.info(`Set aux mode to ${on}`);
     this.sendCommand(on ? '32303031030a' : '32303030030a');
+    return true;
   }
 
   /**
@@ -926,6 +924,15 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     return succeeds;
   }
 
+  /** All ignition and auxiliary sends use this fail-closed safety decision. */
+  private canSendIgnitionOrAux(): boolean {
+    if (this.shouldDeferRequest(undefined) || !this.ignitionTracker.canOperate()) {
+      this.log.warn('Ignition or auxiliary command blocked: receiver or ignition history is unresolved');
+      return false;
+    }
+    return true;
+  }
+
   private shouldDeferRequest(mode?: OperationMode): boolean {
     return mode !== OperationMode.Off
       && !!(this.ignitionOutcomeUnknown || this.lastStatus?.igniting || this.lastStatus?.shuttingDown || this.pendingShutdown);
@@ -959,10 +966,9 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
       await this.delay(8_000);
       // The mode operation and delays may have left the receiver unresolved.
       // Aux is never an explicit Off, even when merged with a shutdown request.
-      if (!succeeds || this.shouldDeferRequest(undefined)) {
+      if (!succeeds || !this.setAux(request.auxOn)) {
         return false;
       }
-      this.setAux(request.auxOn);
       await this.delay(5_000);
     }
     return succeeds;

@@ -29,7 +29,8 @@ import { Logger } from 'homebridge';
  * to the controller's circuit breaker.
  *
  * Persistence files: `valor-ignition-history-<receiver hash>.json` under the
- * storage path. Legacy unscoped history is a conservative fallback. The
+ * storage path. A companion .required marker retains the expectation that
+ * history exists. Legacy history is migrated without overwriting scoped history. The
  * previous all-in-memory approach lost every diagnostic the moment
  * homebridge rotated its log.
  */
@@ -61,8 +62,9 @@ export class IgnitionTracker {
   private history: IgnitionAttempt[] = [];
   private current: IgnitionAttempt | null = null;
   private readonly filePath?: string;
-  private unreadableHistoryPath?: string;
-  private historyReadError?: Error;
+  private readonly legacyPath?: string;
+  private historyExpected = false;
+  private historyFault?: Error;
 
   constructor(
     private readonly log: Logger,
@@ -70,12 +72,12 @@ export class IgnitionTracker {
     receiverIdentity?: string,
   ) {
     if (storagePath) {
-      const legacyPath = path.join(storagePath, 'valor-ignition-history.json');
+      this.legacyPath = receiverIdentity ? path.join(storagePath, 'valor-ignition-history.json') : undefined;
       const suffix = receiverIdentity ? '-' + createHash('sha256').update(receiverIdentity).digest('hex') : '';
       this.filePath = path.join(storagePath, `valor-ignition-history${suffix}.json`);
       // Legacy history has no receiver identity. Preserve its safety state
       // conservatively until each receiver has its own persisted history.
-      this.load(fs.existsSync(this.filePath) ? this.filePath : legacyPath);
+      this.load();
     } else {
       this.log.debug('IgnitionTracker: no storagePath provided, running in-memory only');
     }
@@ -87,16 +89,8 @@ export class IgnitionTracker {
    * Returns the attempt record so callers can reference its id in log lines.
    */
   recordAttemptStart(attemptInSequence: number, maxInSequence: number, reason: string): IgnitionAttempt {
-    if (this.unreadableHistoryPath) {
-      // A fresh receiver packet cannot resolve a lockout in unread history.
-      // Re-read before replacing it, and honor any recovered lockout evidence.
-      this.load(this.unreadableHistoryPath);
-      if (this.historyReadError) {
-        throw this.historyReadError;
-      }
-      if (this.hasRecentHardLockout()) {
-        throw new Error('Recovered ignition history contains a hard lockout');
-      }
+    if (!this.canOperate()) {
+      throw this.historyFault ?? new Error('Ignition history contains a hard lockout');
     }
     const id = (this.history[this.history.length - 1]?.id ?? 0) + 1;
     this.current = {
@@ -194,15 +188,77 @@ export class IgnitionTracker {
     this.persist();
   }
 
-  private load(historyPath: string) {
-    if (!historyPath) {
+  /** Shared persisted safety verdict for ignition and auxiliary commands. */
+  canOperate(): boolean {
+    if (this.filePath) {
+      this.load();
+    }
+    return !this.historyFault && !this.hasRecentHardLockout();
+  }
+
+  private ensureExpectedMarker(): void {
+    if (!this.filePath) {
       return;
     }
     try {
-      this.unreadableHistoryPath = historyPath;
-      const raw = fs.readFileSync(historyPath, 'utf-8');
-      this.unreadableHistoryPath = undefined;
-      this.historyReadError = undefined;
+      fs.writeFileSync(this.filePath + '.required', '', { flag: 'wx', mode: 0o600 });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+        throw err;
+      }
+    }
+  }
+
+  private load(): void {
+    if (!this.filePath) {
+      return;
+    }
+    this.historyFault = undefined;
+    let documentRead = false;
+    try {
+      let raw: string;
+      let migrateLegacy = false;
+      try {
+        // Never use existsSync to choose a different safety history. Only a
+        // confirmed ENOENT permits first-time legacy migration.
+        raw = fs.readFileSync(this.filePath, 'utf-8');
+        this.historyExpected = true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+          this.historyExpected = true;
+          throw err;
+        }
+        if (this.historyExpected) {
+          throw err;
+        }
+        let markerExists = false;
+        try {
+          fs.readFileSync(this.filePath + '.required', 'utf-8');
+          markerExists = true;
+        } catch (markerError) {
+          if ((markerError as NodeJS.ErrnoException).code !== 'ENOENT') {
+            throw markerError;
+          }
+        }
+        if (markerExists) {
+          throw err;
+        }
+        if (!this.legacyPath) {
+          this.history = [];
+          return;
+        }
+        try {
+          raw = fs.readFileSync(this.legacyPath, 'utf-8');
+          migrateLegacy = true;
+        } catch (legacyError) {
+          if ((legacyError as NodeJS.ErrnoException).code === 'ENOENT') {
+            this.history = [];
+            return;
+          }
+          throw legacyError;
+        }
+      }
+      documentRead = true;
       const parsed = JSON.parse(raw);
       const outcomes: AttemptOutcome[] = ['pending', 'success', 'soft-fail', 'hard-fail', 'aborted', 'unknown'];
       if (!parsed || !Array.isArray(parsed.history)) {
@@ -224,11 +280,12 @@ export class IgnitionTracker {
             // Flame on (0x0080), ignition (0x0010) and shutdown (0x0100) cleared.
             && (parseInt(attempt.finalStatusBits, 16) & 0x0190) === 0x0080);
         if (validRecord && validSuccess) {
-          return attempt;
+          return attempt.outcome === 'pending' ? { ...attempt, outcome: 'unknown' } : attempt;
         }
         // A damaged record must not erase lockout evidence elsewhere in the
         // history, or downgrade its own known lockout to temporary uncertainty.
-        this.warn('IgnitionTracker: malformed history entry; preserving known lockouts and receiver uncertainty');
+        this.historyFault = new Error('Malformed or contradictory ignition history requires operator recovery');
+        this.warn(this.historyFault.message);
         return {
           id: index + 1, attemptInSequence: 0, maxInSequence: IgnitionTracker.MAX_ATTEMPTS,
           startedAtIso: new Date().toISOString(),
@@ -236,25 +293,35 @@ export class IgnitionTracker {
           reason: 'Malformed ignition history entry',
         };
       });
-      this.log.debug(`IgnitionTracker: loaded ${this.history.length} historical attempts from ${historyPath}`);
+      if (!this.historyFault && migrateLegacy) {
+        // Link the complete temporary file without overwriting a scoped
+        // history that may have appeared since the ENOENT above.
+        this.persist(true, true);
+      }
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-        this.unreadableHistoryPath = undefined;
-        this.historyReadError = undefined;
-        return;
+      this.historyFault = err as Error;
+      this.warn(`IgnitionTracker: history is blocked (${this.historyFault.message}); operator recovery required`);
+      if (!this.history.length) {
+        this.history = [{
+          id: 1, attemptInSequence: 0, maxInSequence: IgnitionTracker.MAX_ATTEMPTS,
+          startedAtIso: new Date().toISOString(), outcome: 'unknown', reason: 'Ignition history unavailable',
+        }];
       }
-      if (this.unreadableHistoryPath) {
-        this.historyReadError = err as Error;
+    } finally {
+      if (documentRead) {
+        try {
+          // Keep the expectation even for damaged JSON, without discarding
+          // lockout evidence if creating this marker itself fails.
+          this.ensureExpectedMarker();
+        } catch (err) {
+          this.historyFault = this.historyFault ?? err as Error;
+          this.warn(`IgnitionTracker: history marker is blocked (${(err as Error).message})`);
+        }
       }
-      this.warn(`IgnitionTracker: failed to read history (${(err as Error).message}); receiver state unknown`);
-      this.history = [{
-        id: 1, attemptInSequence: 0, maxInSequence: IgnitionTracker.MAX_ATTEMPTS,
-        startedAtIso: new Date().toISOString(), outcome: 'unknown', reason: 'Ignition history unavailable',
-      }];
     }
   }
 
-  private persist(required = false) {
+  private persist(required = false, createOnly = false) {
     if (!this.filePath) {
       return;
     }
@@ -263,7 +330,13 @@ export class IgnitionTracker {
       const payload = JSON.stringify({ history: this.history }, null, 2);
       // Keep the previous restart guard intact until the complete replacement is ready.
       fs.writeFileSync(temporaryPath, payload, { flag: 'wx', mode: 0o600 });
-      fs.renameSync(temporaryPath, this.filePath);
+      this.ensureExpectedMarker();
+      if (createOnly) {
+        fs.linkSync(temporaryPath, this.filePath);
+      } else {
+        fs.renameSync(temporaryPath, this.filePath);
+      }
+      this.historyExpected = true;
     } catch (err) {
       this.warn(`IgnitionTracker: failed to persist history (${(err as Error).message})`);
       if (required) {
