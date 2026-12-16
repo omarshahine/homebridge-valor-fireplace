@@ -219,7 +219,9 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     this.igniting = newStatus.igniting;
     this.shuttingDown = newStatus.shuttingDown;
     this.lastStatus = newStatus;
-    this.ignitionOutcomeUnknown = false;
+    if (this.isTerminalStatus(newStatus)) {
+      this.ignitionOutcomeUnknown = false;
+    }
     this.emit('status', this.lastStatus);
     this.enforceNoManualMode(newStatus);
     if (this.connectionLossReported) {
@@ -326,10 +328,9 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
    * Ignite the fireplace, retrying up to `IgnitionTracker.MAX_ATTEMPTS`
    * times. Each attempt sends the Ignite command, waits for the receiver's
    * own ignition cycle to resolve, and either declares success
-   * (`guardFlameOn` confirmed), a soft failure (receiver cleanly gave up —
-   * `igniting` cleared but no flame), or a hard lockout (`igniting` bit
-   * stuck past `IGNITION_TIMEOUT_MS` — receiver is in safety fault and
-   * needs manual reset).
+   * (flame confirmed with transitions cleared), a soft failure (receiver
+   * cleanly gave up with transitions cleared and no flame), or an unknown
+   * outcome. Progress packets and timeouts never establish a lockout.
    *
    * Logs each attempt as `[ignite] Attempt N of M` so the failure pattern
    * is visible in `homebridge.log` after the fact. Persists every outcome
@@ -341,16 +342,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
       this.log.debug('Ignore — an ignition sequence is already in progress!');
       return false;
     }
-    if (this.ignitionTracker.hasRecentHardLockout()) {
-      this.log.error(
-        '[ignite] Refusing to attempt — prior session ended in hard lockout. ' +
-        'Manual intervention required (cycle gas at the wall, paperclip-reset the WiFi module, ' +
-        'or retry ignition from the handheld). Restart homebridge after recovery to clear this state.',
-      );
-      return false;
-    }
-    if (this.ignitionOutcomeUnknown || this.lastStatus?.igniting || this.lastStatus?.shuttingDown) {
-      this.log.warn('[ignite] Receiver state is unconfirmed or transitioning; waiting for fresh settled status before ignition');
+    if (!this.canSendIgnitionOrAux()) {
       return false;
     }
     this.ignitionAbortRequested = false;
@@ -362,20 +354,46 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
           this.log.info(`[ignite] Attempt sequence aborted by user request before attempt ${attempt} of ${max}`);
           return false;
         }
+        if (!this.canSendIgnitionOrAux()) {
+          return false;
+        }
         this.log.info(`[ignite] Attempt ${attempt} of ${max}: sending Ignite command`);
+        this.ignitionOutcomeUnknown = true;
         const record = this.ignitionTracker.recordAttemptStart(attempt, max, 'auto-retry');
         const startedAt = Date.now();
-        this.sendCommand('314103');
-        const outcome = await this.waitForIgnitionOutcome(attempt, max);
+        let outcome: Awaited<ReturnType<FireplaceController['waitForIgnitionOutcome']>>;
+        try {
+          this.sendCommand('314103');
+          outcome = await this.waitForIgnitionOutcome(attempt, max);
+        } catch (err) {
+          // A transport exception cannot prove the receiver did not accept
+          // Ignite. Persist uncertainty instead of letting the outer queue
+          // start another sequence against a potentially lighting burner.
+          this.log.warn(`[ignite] Attempt interrupted: ${(err as Error).message}`);
+          outcome = 'unknown';
+        }
+        // Preserve receiver uncertainty even when Off takes precedence over
+        // the attempt outcome. Only a fresh status packet can clear it.
+        if (outcome === 'unknown') {
+          this.ignitionOutcomeUnknown = true;
+          this.ignitionTracker.recordUnknown(Date.now() - startedAt, this.lastStatus?.statusBitsHex ?? '????');
+        } else {
+          // Polling resolves an attempt only from a fresh terminal packet.
+          this.ignitionOutcomeUnknown = false;
+        }
+        if (this.ignitionAbortRequested) {
+          outcome = 'aborted';
+        }
         const elapsedMs = Date.now() - startedAt;
         const bits = this.lastStatus?.statusBitsHex ?? '????';
         if (outcome === 'aborted') {
-          this.ignitionTracker.recordAborted(elapsedMs, bits);
+          if (!this.ignitionOutcomeUnknown) {
+            this.ignitionTracker.recordAborted(elapsedMs, bits);
+          }
           this.log.info(
             `[ignite] Attempt ${attempt} of ${max}: aborted by user request after ` +
             `${Math.round(elapsedMs / 1000)}s — ensuring burner is off.`,
           );
-          await this.ensureOffAfterAbort();
           return false;
         }
         if (outcome === 'success') {
@@ -388,8 +406,6 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
           return true;
         }
         if (outcome === 'unknown') {
-          this.ignitionOutcomeUnknown = true;
-          this.ignitionTracker.recordUnknown(elapsedMs, bits);
           this.log.warn('[ignite] No fresh receiver confirmation; stopping retries until fresh status arrives');
           return false;
         }
@@ -399,14 +415,6 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
             `[ignite] Attempt ${attempt} of ${max}: ✗ soft-fail after ${Math.round(elapsedMs / 1000)}s — ` +
             `receiver gave up cleanly (bits=0x${bits}). Common on cold starts.`,
           );
-        } else {
-          this.ignitionTracker.recordHardLockout(elapsedMs, bits);
-          this.log.error(
-            `[ignite] Attempt ${attempt} of ${max}: ✗ HARD LOCKOUT — igniting bit stuck after ` +
-            `${Math.round(elapsedMs / 1000)}s (bits=0x${bits}). Stopping retry sequence; manual reset required.`,
-          );
-          this.emit('lockout', true);
-          return false;
         }
         if (attempt < max) {
           const delaySec = Math.round(IgnitionTracker.RETRY_DELAY_MS / 1000);
@@ -425,7 +433,15 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
       this.emit('lockout', true);
       return false;
     } finally {
-      this.igniteSequenceActive = false;
+      try {
+        // Every abort exit, including a retry wait, must confirm shutdown.
+        // Keep sequence ownership until that safety cleanup finishes.
+        if (this.ignitionAbortRequested) {
+          await this.ensureOffAfterAbort();
+        }
+      } finally {
+        this.igniteSequenceActive = false;
+      }
     }
   }
 
@@ -450,26 +466,24 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
    *  - `'success'`: `guardFlameOn` came up — pilot caught.
    *  - `'soft-fail'`: `igniting` cleared back to 0 but no flame. Receiver
    *    gave up cleanly. Worth retrying.
-   *  - `'hard-fail'`: `IGNITION_TIMEOUT_MS` elapsed with `igniting` still
-   *    set in the final fresh response. Receiver needs manual reset.
-   *  - `'unknown'`: final poll did not receive fresh status. Stop retries
-   *    without asserting a confirmed hardware lockout.
+   *  - `'aborted'`: Off requested and the poll confirmed terminal status.
+   *  - `'unknown'`: no terminal status confirmed. Progress or a timeout
+   *    cannot establish an outcome, even when Off is requested.
    */
   private async waitForIgnitionOutcome(attempt: number, max: number): Promise<
-    'success' | 'soft-fail' | 'hard-fail' | 'aborted' | 'unknown'
+    'success' | 'soft-fail' | 'aborted' | 'unknown'
   > {
     const start = Date.now();
     const timeoutMs = IgnitionTracker.IGNITION_TIMEOUT_MS;
-    let lastPollConfirmedIgniting = false;
     while (Date.now() - start < timeoutMs) {
       // Bail mid-attempt the instant the user asks to stop — don't run the
       // full ignition window before honoring an Off.
       if (this.ignitionAbortRequested) {
-        return 'aborted';
+        return 'unknown';
       }
       await this.delay(FireplaceController.IGNITE_POLL_INTERVAL_MS);
       if (this.ignitionAbortRequested) {
-        return 'aborted';
+        return 'unknown';
       }
       // Subscribe to the next status event before sending the poll, so we
       // can't race the response. Replaces a fixed 500ms wait that risked
@@ -481,17 +495,16 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
         this.log.debug('[ignite] Status request during ignite wait failed (will retry)');
       }
       const s = await responsePromise;
-      lastPollConfirmedIgniting = !!s?.igniting;
+      if (this.ignitionAbortRequested) {
+        // Off takes precedence, but an earlier progress packet cannot
+        // confirm the outcome of this poll. Persist uncertainty on timeout.
+        return s && this.isTerminalStatus(s) ? 'aborted' : 'unknown';
+      }
       if (!s) {
         continue;
       }
-      if (s.guardFlameOn) {
-        return 'success';
-      }
-      if (!s.igniting) {
-        // Receiver cleared the igniting bit but never confirmed flame.
-        // Classic soft failure — the most common cold-start outcome.
-        return 'soft-fail';
+      if (this.isTerminalStatus(s)) {
+        return s.guardFlameOn ? 'success' : 'soft-fail';
       }
       // Promote progress ticks to info so the homebridge log shows the
       // attempt is alive during the 90s ignition window. Otherwise users
@@ -500,7 +513,11 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
         `[ignite] Attempt ${attempt}/${max}: still igniting at ${Math.round((Date.now() - start) / 1000)}s (bits=0x${s.statusBitsHex})`,
       );
     }
-    return lastPollConfirmedIgniting ? 'hard-fail' : 'unknown';
+    return 'unknown';
+  }
+
+  private isTerminalStatus(status: FireplaceStatus): boolean {
+    return !status.igniting && !status.shuttingDown;
   }
 
   /**
@@ -798,7 +815,7 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     }
     // Transitional hardware state is a temporary refusal, not an exhausted
     // local ignition sequence. Keep the request queued until it settles.
-    if (this.shouldDeferOn(mode)) {
+    if (this.shouldDeferRequest(mode)) {
       this.log.debug('Receiver state is unknown or transitioning; defer requested On until settled status');
       return false;
     }
@@ -807,11 +824,12 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
       this.log.info('Ignite fireplace');
       const igniteSucceeded = await this.igniteFireplace();
       if (!igniteSucceeded) {
-        // igniteFireplace() already ran its own MAX_ATTEMPTS retry sequence
-        // and (on hard-fail) flipped the lockout circuit breaker. Returning
+        // igniteFireplace() already ran its own MAX_ATTEMPTS retry sequence.
+        // Returning
         // true here keeps requestController from queueing a second-layer
-        // 90s retry storm on top of that.
-        return true;
+        // 90s retry storm on top of that. An unknown outcome instead keeps
+        // On pending; subsequent queue retries wait for fresh status.
+        return !this.ignitionOutcomeUnknown && this.ignitionTracker.canOperate();
       }
       // Ignition succeeded. The receiver lands in Manual by default —
       // fall through so we still apply the user's requested mode (e.g.
@@ -847,9 +865,13 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     return true;
   }
 
-  setAux(on: boolean) {
+  setAux(on: boolean): boolean {
+    if (!this.canSendIgnitionOrAux()) {
+      return false;
+    }
     this.log.info(`Set aux mode to ${on}`);
     this.sendCommand(on ? '32303031030a' : '32303030030a');
+    return true;
   }
 
   /**
@@ -874,13 +896,12 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     if (request.mode === OperationMode.Off) {
       this.abortIgnition();
     }
-    // If a prior session ended in a hard lockout, block everything except
-    // an explicit Off (which can't hurt and may help reconcile state).
-    if (this.ignitionTracker.hasRecentHardLockout() && request.mode !== OperationMode.Off) {
+    // Refresh repaired history before deciding. Explicit Off stays available
+    // even when persisted history still blocks ignition and auxiliary work.
+    if (request.mode !== OperationMode.Off && !this.ignitionTracker.canOperate()) {
       this.log.warn(
-        'Ignoring request — fireplace is in Mertik GV60 hard-lockout state. ' +
-        'Physical intervention required to clear (cycle gas at the wall, paperclip-reset the WiFi module, ' +
-        'or retry ignition from the handheld). Restart homebridge after recovery.',
+        'Ignoring request: ignition history is unresolved or in hard-lockout state. ' +
+        'Resolve history faults or the physical lockout before retrying.',
       );
       return false;
     }
@@ -902,15 +923,24 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     return succeeds;
   }
 
-  private shouldDeferOn(mode: OperationMode): boolean {
-    return OperationModeUtils.needsIgnite(mode)
+  /** All ignition and auxiliary sends use this fail-closed safety decision. */
+  private canSendIgnitionOrAux(): boolean {
+    if (this.shouldDeferRequest(undefined) || !this.ignitionTracker.canOperate()) {
+      this.log.warn('Ignition or auxiliary command blocked: receiver or ignition history is unresolved');
+      return false;
+    }
+    return true;
+  }
+
+  private shouldDeferRequest(mode?: OperationMode): boolean {
+    return mode !== OperationMode.Off
       && !!(this.ignitionOutcomeUnknown || this.lastStatus?.igniting || this.lastStatus?.shuttingDown || this.pendingShutdown);
   }
 
   private async applyRequest(request: IRequest, currentMode: OperationMode): Promise<boolean> {
-    // A matching cached mode cannot satisfy On while a shutdown is still
-    // pending. Defer before the same-mode shortcut or any merged commands.
-    if (request.mode !== undefined && this.shouldDeferOn(request.mode)) {
+    // Only explicit Off may act while the receiver state is unresolved.
+    // Defer standalone setpoints and auxiliary commands as well as On.
+    if (this.shouldDeferRequest(request.mode)) {
       return false;
     }
     let succeeds = true;
@@ -933,7 +963,11 @@ export class FireplaceController extends EventEmitter implements IFireplaceContr
     await this.delay(5_000);
     if ((!request.temperature || request.temperature > 0.0) && request.auxOn !== undefined) {
       await this.delay(8_000);
-      this.setAux(request.auxOn);
+      // The mode operation and delays may have left the receiver unresolved.
+      // Aux is never an explicit Off, even when merged with a shutdown request.
+      if (!succeeds || !this.setAux(request.auxOn)) {
+        return false;
+      }
       await this.delay(5_000);
     }
     return succeeds;
